@@ -49,7 +49,7 @@ pub enum ToastKind {
     Error,
 }
 
-/// 一条短暂提示（显示在窗口底部居中）。
+/// 一条短暂提示（显示在窗口底部居中，只读、无交互按钮）。
 #[derive(Debug, Clone)]
 pub struct Toast {
     /// 类型（决定图标与颜色）。
@@ -58,8 +58,6 @@ pub struct Toast {
     pub text: String,
     /// `ctx.input(|i| i.time)` 时间戳，超过后自动消失。
     pub expires_at: f64,
-    /// 可选的行动按钮文案（如「撤销」）。
-    pub action_label: Option<String>,
 }
 
 fn button_colors(
@@ -528,9 +526,8 @@ pub fn spinner(ui: &mut Ui, pal: &Palette, size: f32) -> Response {
     resp
 }
 
-/// 绘制窗口底部的 Toast；返回是否点击了行动按钮（如「撤销」）。
-pub fn show_toast(ctx: &Context, pal: &Palette, toast: &Toast) -> bool {
-    let mut action_clicked = false;
+/// 绘制窗口底部的 Toast（自动过期由调用方负责）。
+pub fn show_toast(ctx: &Context, pal: &Palette, toast: &Toast) {
     let (glyph, color) = match toast.kind {
         ToastKind::Info => (Glyph::Info, pal.accent_text),
         ToastKind::Success => (Glyph::Check, pal.success),
@@ -538,7 +535,7 @@ pub fn show_toast(ctx: &Context, pal: &Palette, toast: &Toast) -> bool {
     };
     Area::new(Id::unique("app_toast"))
         .order(Order::Foreground)
-        .interactable(true)
+        .interactable(false)
         .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -16.0))
         .show(ctx, |ui| {
             Frame::new()
@@ -562,15 +559,9 @@ pub fn show_toast(ctx: &Context, pal: &Palette, toast: &Toast) -> bool {
                             Sense::hover(),
                         );
                         ui.painter().galley(text_rect.min, galley, pal.text);
-                        if let Some(label) = &toast.action_label {
-                            if button_ex(ui, pal, true, label, None, ButtonKind::Soft).clicked() {
-                                action_clicked = true;
-                            }
-                        }
                     });
                 });
         });
-    action_clicked
 }
 
 /// 空状态提示块：图标圆底 + 标题 + 自动换行的说明，全部按同一中轴线手工居中绘制。

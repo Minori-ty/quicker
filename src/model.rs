@@ -496,7 +496,7 @@ impl IconImage {
 /// 面板上的一个动作（对应一个小方格）。一个动作可以包含多个步骤，即「组合动作」。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Action {
-    /// 稳定唯一 id，用于选中、编辑与撤销删除后的还原。
+    /// 稳定唯一 id，用于选中、编辑与删除时定位。
     pub id: String,
     /// 方格上显示的名称。
     pub name: String,

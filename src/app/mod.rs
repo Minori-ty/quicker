@@ -27,7 +27,7 @@ use crate::config::ConfigStore;
 use crate::error::AiError;
 use crate::executor::{run_action, RunReport};
 use crate::hotkey::{is_outside_rect, InputWatcher, WatcherEvent};
-use crate::model::{next_action_id, Action, Config, MAX_NAME_CHARS};
+use crate::model::{next_action_id, Config, MAX_NAME_CHARS};
 use crate::plugin::PluginRegistry;
 
 pub use manager::{ManagerPage, ManagerUi};
@@ -172,7 +172,6 @@ pub struct QuickerApp {
     /// 当前登记给输入监听线程的面板物理矩形（`[left, top, right, bottom)`，已含容差）。
     last_panel_rect: Option<(i32, i32, i32, i32)>,
     pub(super) toast: Option<Toast>,
-    last_deleted: Option<(usize, Action)>,
     first_frame: bool,
     exec_in_flight: usize,
     /// 已安装软件扫描请求序号（面板「选择已安装的软件」浮层用）。
@@ -258,7 +257,6 @@ impl QuickerApp {
             last_panel_pos: None,
             last_panel_rect: None,
             toast: None,
-            last_deleted: None,
             first_frame: true,
             exec_in_flight: 0,
             app_scan_seq: 0,
@@ -269,7 +267,6 @@ impl QuickerApp {
                 kind: ToastKind::Error,
                 text: notice,
                 expires_at: 10.0,
-                action_label: None,
             });
         }
         app
@@ -280,13 +277,12 @@ impl QuickerApp {
     }
 
     /// 设置一条 Toast 提示（自动滚动过期时间）。
-    pub(super) fn set_toast(&mut self, kind: ToastKind, text: String, action_label: Option<&str>) {
+    pub(super) fn set_toast(&mut self, kind: ToastKind, text: String) {
         let expires_at = self.now() + if kind == ToastKind::Error { 6.0 } else { 4.5 };
         self.toast = Some(Toast {
             kind,
             text,
             expires_at,
-            action_label: action_label.map(str::to_owned),
         });
     }
 
@@ -295,7 +291,7 @@ impl QuickerApp {
         match self.store.save(&self.config) {
             Ok(()) => true,
             Err(e) => {
-                self.set_toast(ToastKind::Error, format!("保存配置失败：{e}"), None);
+                self.set_toast(ToastKind::Error, format!("保存配置失败：{e}"));
                 false
             }
         }
@@ -515,7 +511,6 @@ impl QuickerApp {
             self.set_toast(
                 ToastKind::Error,
                 format!("「{}」没有可执行的步骤", action.name),
-                None,
             );
             return;
         }
@@ -538,7 +533,7 @@ impl QuickerApp {
             });
         if let Err(e) = spawned {
             self.exec_in_flight = self.exec_in_flight.saturating_sub(1);
-            self.set_toast(ToastKind::Error, format!("无法启动执行线程：{e}"), None);
+            self.set_toast(ToastKind::Error, format!("无法启动执行线程：{e}"));
         }
     }
 
@@ -551,7 +546,6 @@ impl QuickerApp {
             self.set_toast(
                 ToastKind::Error,
                 "面板已满，无法再复制动作（可减少列数或删除其他动作）".to_owned(),
-                None,
             );
             return;
         }
@@ -565,51 +559,19 @@ impl QuickerApp {
         let toast_name = copy.name.clone();
         self.config.actions.insert(idx + 1, copy);
         if self.persist() {
-            self.set_toast(
-                ToastKind::Success,
-                format!("已复制为「{toast_name}」"),
-                None,
-            );
+            self.set_toast(ToastKind::Success, format!("已复制为「{toast_name}」"));
         }
     }
 
-    /// 删除一个动作，并记住位置以支持「撤销」。
+    /// 删除一个动作并立即落盘：直接删除，不弹提示、不提供撤销。
     pub(super) fn delete_action(&mut self, action_id: &str) {
         let Some(idx) = self.config.index_of(action_id) else {
             return;
         };
         let removed = self.config.actions.remove(idx);
-        self.last_deleted = Some((idx, removed.clone()));
         self.manager.on_action_removed(&removed.id);
-        if self.persist() {
-            self.set_toast(
-                ToastKind::Info,
-                format!("已删除「{}」", removed.name),
-                Some("撤销"),
-            );
-        }
-    }
-
-    /// 撤销最近一次删除。
-    fn undo_delete(&mut self) {
-        let Some((idx, action)) = self.last_deleted.take() else {
-            return;
-        };
-        if self.config.actions.len() >= self.config.max_actions() {
-            self.set_toast(
-                ToastKind::Error,
-                "面板已满，无法恢复该动作".to_owned(),
-                None,
-            );
-            self.last_deleted = Some((idx, action));
-            return;
-        }
-        let pos = idx.min(self.config.actions.len());
-        let name = action.name.clone();
-        self.config.actions.insert(pos, action);
-        if self.persist() {
-            self.set_toast(ToastKind::Success, format!("已恢复「{name}」"), None);
-        }
+        log::info!("已删除动作：{}（{}）", removed.name, removed.id);
+        self.persist();
     }
 
     fn handle_event(&mut self, ev: AppEvent) {
@@ -640,7 +602,6 @@ impl QuickerApp {
                         self.set_toast(
                             ToastKind::Success,
                             "AI 已按你的要求修改动作内容，确认后点击保存修改".to_owned(),
-                            None,
                         );
                     }
                     Err(e) => {
@@ -713,7 +674,7 @@ impl QuickerApp {
                         None => self.show_panel_centered(),
                     }
                 }
-                self.set_toast(ToastKind::Error, summary, None);
+                self.set_toast(ToastKind::Error, summary);
             }
         }
     }
@@ -828,11 +789,7 @@ impl eframe::App for QuickerApp {
             if now >= toast.expires_at {
                 self.toast = None;
             } else {
-                let clicked = widgets::show_toast(&ctx, &self.palette, &toast);
-                if clicked && toast.action_label.is_some() {
-                    self.toast = None;
-                    self.undo_delete();
-                }
+                widgets::show_toast(&ctx, &self.palette, &toast);
                 ctx.request_repaint_after(Duration::from_millis(120));
             }
         }

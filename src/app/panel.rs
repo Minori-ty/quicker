@@ -1103,7 +1103,7 @@ impl QuickerApp {
             action.icon_image = Some(icon.clone());
         }
         if let Err(e) = action.validate() {
-            self.set_toast(super::ToastKind::Error, e.to_string(), None);
+            self.set_toast(super::ToastKind::Error, e.to_string());
             return;
         }
         self.commit_new_action(action);
@@ -1115,7 +1115,6 @@ impl QuickerApp {
             self.set_toast(
                 super::ToastKind::Error,
                 format!("面板已满（4×4 共 {MAX_ACTIONS} 格），请先删除部分动作"),
-                None,
             );
             return;
         }
@@ -1134,7 +1133,6 @@ impl QuickerApp {
             self.set_toast(
                 super::ToastKind::Success,
                 format!("已添加「{name}」到面板，右键方格可编辑"),
-                None,
             );
         }
     }

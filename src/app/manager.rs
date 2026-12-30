@@ -169,8 +169,12 @@ impl Default for ManagerUi {
 
 impl ManagerUi {
     /// 打开管理窗口时的状态初始化。
+    ///
+    /// 每次重新打开都把 AI 页恢复成「输入」状态：上次生成的草稿 / 错误卡片不再保留
+    /// （提示词文本保留在输入框里，方便直接再改再生成）；关闭期间到达的旧结果会因序号不匹配被丢弃。
     pub fn on_open(&mut self, page: ManagerPage, secrets: &Secrets) {
         self.page = page;
+        self.ai_state = AiState::Idle;
         self.confirm_import = None;
         self.key_draft = secrets.deepseek_api_key.clone();
         self.show_key = false;
@@ -554,8 +558,8 @@ impl QuickerApp {
         }
         if intent.delete {
             if let Some(id) = self.manager.form.as_ref().map(|f| f.action.id.clone()) {
+                // 直接删除（无确认、无提示、无撤销），删完回到面板
                 self.delete_action(&id);
-                // 删除后回到面板（Toast 的「撤销」在面板底部可见）
                 self.show_panel_again();
             }
         }
@@ -621,7 +625,7 @@ impl QuickerApp {
                     if self.config.actions.len() >= self.config.max_actions() {
                         let msg =
                             "面板已满（4×4 共 16 格），无法新增动作，请先删除部分动作".to_owned();
-                        self.set_toast(ToastKind::Error, msg.clone(), None);
+                        self.set_toast(ToastKind::Error, msg.clone());
                         if let Some(f) = self.manager.form.as_mut() {
                             f.error = Some(msg);
                         }
@@ -631,11 +635,7 @@ impl QuickerApp {
                 }
                 if self.persist() {
                     self.manager.form = Some(ActionForm::from_action(action.clone(), false));
-                    self.set_toast(
-                        ToastKind::Success,
-                        format!("已保存「{}」", action.name),
-                        None,
-                    );
+                    self.set_toast(ToastKind::Success, format!("已保存「{}」", action.name));
                 }
             }
             Err(msg) => {
@@ -734,7 +734,6 @@ impl QuickerApp {
             self.set_toast(
                 ToastKind::Error,
                 "面板已满（4×4 共 16 格），无法添加；请先删除部分动作".to_owned(),
-                None,
             );
             return;
         }
@@ -746,17 +745,13 @@ impl QuickerApp {
         self.config.actions.push(action);
         if self.persist() {
             self.manager.ai_state = AiState::Idle;
-            self.set_toast(
-                ToastKind::Success,
-                format!("已添加到面板：「{name}」"),
-                None,
-            );
+            self.set_toast(ToastKind::Success, format!("已添加到面板：「{name}」"));
         }
     }
 
     fn apply_settings_intent(&mut self, intent: SettingsIntent) {
         if let Some(err) = intent.error {
-            self.set_toast(ToastKind::Error, err, None);
+            self.set_toast(ToastKind::Error, err);
         }
         if intent.long_press_changed {
             self.watcher
@@ -782,9 +777,9 @@ impl QuickerApp {
         }
         if intent.open_dir {
             if let Err(e) = self.store.ensure_dirs() {
-                self.set_toast(ToastKind::Error, format!("无法创建配置目录：{e}"), None);
+                self.set_toast(ToastKind::Error, format!("无法创建配置目录：{e}"));
             } else if let Err(e) = open::that(self.store.root()) {
-                self.set_toast(ToastKind::Error, format!("无法打开配置目录：{e}"), None);
+                self.set_toast(ToastKind::Error, format!("无法打开配置目录：{e}"));
             }
         }
         if intent.quit {
@@ -800,7 +795,7 @@ impl QuickerApp {
             Ok(exe) => exe,
             Err(e) => {
                 self.manager.autostart = false;
-                self.set_toast(ToastKind::Error, format!("设置开机自动启动失败：{e}"), None);
+                self.set_toast(ToastKind::Error, format!("设置开机自动启动失败：{e}"));
                 return;
             }
         };
@@ -818,17 +813,16 @@ impl QuickerApp {
                 } else {
                     "已关闭开机自动启动"
                 };
-                self.set_toast(ToastKind::Success, msg.to_owned(), None);
+                self.set_toast(ToastKind::Success, msg.to_owned());
             }
             Ok(()) => {
                 self.set_toast(
                     ToastKind::Error,
                     "启动项写入后校验不一致，请检查系统安全软件是否拦截了注册表修改".to_owned(),
-                    None,
                 );
             }
             Err(e) => {
-                self.set_toast(ToastKind::Error, format!("设置开机自动启动失败：{e}"), None);
+                self.set_toast(ToastKind::Error, format!("设置开机自动启动失败：{e}"));
             }
         }
     }
@@ -840,7 +834,6 @@ impl QuickerApp {
             self.set_toast(
                 ToastKind::Error,
                 "Base URL 需以 http:// 或 https:// 开头".to_owned(),
-                None,
             );
             return;
         }
@@ -854,11 +847,11 @@ impl QuickerApp {
             Ok(()) => {
                 self.manager.key_draft = self.secrets.deepseek_api_key.clone();
                 if self.persist() {
-                    self.set_toast(ToastKind::Success, "AI 设置已保存".to_owned(), None);
+                    self.set_toast(ToastKind::Success, "AI 设置已保存".to_owned());
                 }
             }
             Err(e) => {
-                self.set_toast(ToastKind::Error, format!("保存密钥失败：{e}"), None);
+                self.set_toast(ToastKind::Error, format!("保存密钥失败：{e}"));
             }
         }
     }
@@ -879,9 +872,8 @@ impl QuickerApp {
             Ok(()) => self.set_toast(
                 ToastKind::Success,
                 format!("配置已导出：{}", path.display()),
-                None,
             ),
-            Err(e) => self.set_toast(ToastKind::Error, format!("导出失败：{e}"), None),
+            Err(e) => self.set_toast(ToastKind::Error, format!("导出失败：{e}")),
         }
     }
 
@@ -897,7 +889,7 @@ impl QuickerApp {
             Ok(cfg) => {
                 self.manager.confirm_import = Some(cfg);
             }
-            Err(e) => self.set_toast(ToastKind::Error, format!("导入失败：{e}"), None),
+            Err(e) => self.set_toast(ToastKind::Error, format!("导入失败：{e}")),
         }
     }
 
@@ -914,7 +906,6 @@ impl QuickerApp {
             self.set_toast(
                 ToastKind::Success,
                 format!("配置已导入：共 {} 个动作", self.config.actions.len()),
-                None,
             );
         }
     }
@@ -2633,6 +2624,38 @@ mod tests {
         assert_eq!(ui.page, ManagerPage::Settings);
         assert!(ui.form.is_some(), "切换管理页面不应清空独立编辑窗口的表单");
         assert!(ui.confirm_import.is_none());
+    }
+
+    #[test]
+    fn manager_on_open_resets_ai_page_back_to_input() {
+        let secrets = Secrets::default();
+        let draft = ActionDraft {
+            action: action_with(Step::new("wait", json!({"ms": 1}))),
+            explanation: "x".to_owned(),
+        };
+        let mut ui = ManagerUi {
+            ai_prompt: "打开记事本".to_owned(),
+            ai_state: AiState::Ready {
+                draft: draft.clone(),
+            },
+            ..ManagerUi::default()
+        };
+        ui.on_open(ManagerPage::AiCreate, &secrets);
+        assert!(
+            matches!(ui.ai_state, AiState::Idle),
+            "重新打开管理面板应回到 AI 输入状态"
+        );
+        assert_eq!(ui.ai_prompt, "打开记事本", "提示词文本保留在输入框");
+
+        // 关闭期间旧请求的结果：重新打开后不再是 Loading，迟到的结果按序号丢弃
+        ui.ai_state = AiState::Loading { seq: 9 };
+        ui.on_open(ManagerPage::AiCreate, &secrets);
+        assert!(matches!(ui.ai_state, AiState::Idle));
+        ui.finish_ai(9, Ok(draft));
+        assert!(
+            matches!(ui.ai_state, AiState::Idle),
+            "旧结果不应把界面重新切回结果卡片"
+        );
     }
 
     #[test]
