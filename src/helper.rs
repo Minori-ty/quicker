@@ -1,4 +1,4 @@
-//! 常驻 Windows 助手服务：一个启动时预热的 PS 进程，负责两件对延迟敏感的原生工作。
+//! 常驻 Windows 助手服务：一个启动时预热的 PS 进程，负责三件对延迟敏感的原生工作。
 //!
 //! 1. **框选截图**：加载 .NET 并编译一个 C# 遮罩窗口（双缓冲 + 只重绘选区脏区），
 //!    每次截图只往 stdin 写一行 `SHOT <base64(路径)>`，遮罩通常一两百毫秒内出现。
@@ -15,6 +15,10 @@
 //!    - 按住右键拖动超过 8px → 立刻补发按下的右键，后续移动与松开正常送达。
 //!
 //!    面板弹出后守卫随即关闭，面板内的右键菜单与长按右键不受任何影响。
+//!
+//! 3. **读取鼠标选中的文本**：`COPY <等待毫秒>` 在独立 STA 线程里记录剪贴板序号、向当前前台窗口
+//!    模拟一次 Ctrl+C、等待剪贴板变化并读出新文本，再把原剪贴板文本还原；终端窗口（Ctrl+C 会变成
+//!    中断信号）与前台是本程序时直接跳过。这样「读取选中文本」只需一两百毫秒，且不破坏剪贴板。
 //!
 //! 进程在程序启动时由 [`prewarm`] 后台预热；异常退出时自动丢弃并在下次请求时重启。
 
@@ -74,6 +78,9 @@ pub enum ShotReply {
 /// - `SHOT <base64(utf8 输出路径)>` → 回包 `OK <宽> <高>` / `CANCELLED` / `ERROR <base64(utf8 原因)>`；
 /// - `GUARD <0|1>` → 开/关右键守卫（暂存右键按下、长按吞掉、短按补发点击），回包 `DONE`；
 /// - `THRESHOLD <毫秒>` → 设置长按阈值，回包 `DONE`；
+/// - `COPY <等待毫秒>` → 向前台窗口模拟 Ctrl+C 尝试复制选中文本，回包
+///   `TEXT <base64(utf8 文本)>`（成功读取并已还原原剪贴板）/ `NONE`（没有选中文本、前台是终端或本程序）/
+///   `ERROR <base64(utf8 原因)>`；
 /// - 助手主动输出 `LONGPRESS <x> <y>` → 守卫下按住右键达到阈值（物理屏幕坐标），
 ///   由读线程交给 [`set_long_press_callback`] 注册的回调，不进入请求-回包通道。
 const WORKER_SCRIPT: &str = r##"
@@ -301,6 +308,82 @@ public static class ShotRunner {
     }
 }
 
+public static class SelectionCopy {
+    [DllImport("user32.dll")] private static extern uint GetClipboardSequenceNumber();
+    [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr hWnd, System.Text.StringBuilder sb, int maxCount);
+    [DllImport("user32.dll")] private static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+
+    private static string ClassName(IntPtr hWnd) {
+        System.Text.StringBuilder sb = new System.Text.StringBuilder(256);
+        GetClassName(hWnd, sb, sb.Capacity);
+        return sb.ToString();
+    }
+
+    private static bool IsTerminalClass(string cls) {
+        return cls == "ConsoleWindowClass" || cls == "CASCADIA_HOSTING_WINDOW_CLASS" || cls == "mintty";
+    }
+
+    public static string Copy(int waitMs) {
+        IntPtr fg = GetForegroundWindow();
+        if (fg == IntPtr.Zero) return "NONE";
+        uint pid;
+        GetWindowThreadProcessId(fg, out pid);
+        if (pid == 0) return "NONE";
+        // 前台还是本程序（面板尚未完全隐藏）或助手自身：不发按键
+        try {
+            string name = System.Diagnostics.Process.GetProcessById((int)pid).ProcessName.ToLowerInvariant();
+            if (name == "quicker-panel" || name == "powershell" || name == "pwsh") return "NONE";
+        } catch { }
+        // 终端里无选区时按 Ctrl+C 会变成中断信号，直接跳过（交给调用方退回剪贴板）
+        if (IsTerminalClass(ClassName(fg))) return "NONE";
+
+        string oldText = null;
+        bool hadText = false;
+        try {
+            if (Clipboard.ContainsText()) {
+                oldText = Clipboard.GetText();
+                hadText = true;
+            }
+        } catch { }
+
+        uint before = GetClipboardSequenceNumber();
+        keybd_event(0x11, 0, 0, UIntPtr.Zero);
+        keybd_event(0x43, 0, 0, UIntPtr.Zero);
+        keybd_event(0x43, 0, 2, UIntPtr.Zero);
+        keybd_event(0x11, 0, 2, UIntPtr.Zero);
+
+        int waited = 0;
+        while (waited < waitMs) {
+            Thread.Sleep(10);
+            waited += 10;
+            if (GetClipboardSequenceNumber() != before) break;
+        }
+        if (GetClipboardSequenceNumber() == before) return "NONE";
+
+        string copied = null;
+        for (int i = 0; i < 12; i++) {
+            try {
+                if (Clipboard.ContainsText()) {
+                    copied = Clipboard.GetText();
+                    break;
+                }
+            } catch { }
+            Thread.Sleep(10);
+        }
+
+        // 还原原剪贴板文本，避免搜索动作把用户剪贴板里原来的内容顶掉
+        try {
+            if (hadText && !string.IsNullOrEmpty(oldText)) Clipboard.SetText(oldText);
+            else Clipboard.Clear();
+        } catch { }
+
+        if (string.IsNullOrEmpty(copied)) return "NONE";
+        return "TEXT " + Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(copied));
+    }
+}
+
 public static class HelperProgram {
     private delegate IntPtr LowLevelMouseProc(int nCode, IntPtr wParam, IntPtr lParam);
     private const uint REPLAY_MAGIC = 0x514B5231; // 标记助手自己补发的右键事件，钩子原样放行
@@ -469,6 +552,28 @@ public static class HelperProgram {
             } else {
                 WriteLine(Error("非法的阈值"));
             }
+            return;
+        }
+        if (line == "COPY" || line.StartsWith("COPY ")) {
+            int waitMs = 260;
+            if (line.Length > 5) {
+                int parsed;
+                if (int.TryParse(line.Substring(5).Trim(), out parsed)) waitMs = parsed;
+            }
+            if (waitMs < 20) waitMs = 20;
+            if (waitMs > 2000) waitMs = 2000;
+            Thread copier = new Thread(() => {
+                string result;
+                try {
+                    result = SelectionCopy.Copy(waitMs);
+                } catch (Exception ex) {
+                    result = Error(ex.Message);
+                }
+                WriteLine(result);
+            });
+            copier.IsBackground = true;
+            copier.SetApartmentState(ApartmentState.STA);
+            copier.Start();
             return;
         }
         if (line.StartsWith("SHOT ")) {
@@ -734,6 +839,85 @@ pub fn capture(path: &Path, timeout: Duration) -> Result<ShotReply, ShotError> {
     }
 }
 
+/// 尝试读取当前前台窗口鼠标选中的文本（模拟 Ctrl+C，读取后还原原剪贴板）。
+///
+/// - 返回 `Ok(Some(text))`：成功复制到选中文本（原剪贴板文本已还原）；
+/// - 返回 `Ok(None)`：没有选中文本、前台是终端 / 本程序，或等待期间剪贴板没有变化；
+/// - 返回 `Err(..)`：助手不可用、超时或回包异常。
+///
+/// `wait` 是发送 Ctrl+C 后等待剪贴板变化的最长时间（会被限制在 20~2000ms）。
+pub(crate) fn copy_selection(wait: Duration) -> Result<Option<String>, ShotError> {
+    let wait_ms = wait.as_millis().clamp(20, 2000) as u64;
+    let mut guard = lock_slot();
+    ensure_worker(&mut guard)?;
+    let Some(worker) = guard.as_mut() else {
+        return Err(ShotError::Worker("常驻助手不可用".to_owned()));
+    };
+    let line = format!("COPY {wait_ms}\n");
+    let written = worker
+        .stdin
+        .write_all(line.as_bytes())
+        .and_then(|()| worker.stdin.flush());
+    if let Err(e) = written {
+        guard.take();
+        return Err(ShotError::Worker(format!(
+            "无法向常驻助手发送复制请求：{e}"
+        )));
+    }
+    let deadline = Instant::now() + Duration::from_millis(wait_ms + 1500);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            // 超时：丢弃助手，避免迟到的回包和下一次请求错位
+            guard.take();
+            return Err(ShotError::Timeout);
+        }
+        match worker
+            .lines
+            .recv_timeout(remaining.min(Duration::from_millis(200)))
+        {
+            Ok(reply) => {
+                let trimmed = reply.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                return parse_selection_reply(trimmed);
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                guard.take();
+                return Err(ShotError::Worker("常驻助手进程已退出".to_owned()));
+            }
+        }
+    }
+}
+
+/// 解析 `COPY` 指令的回包：`TEXT <base64(UTF-8)>` / `NONE` / `ERROR <base64(UTF-8)>`。
+fn parse_selection_reply(line: &str) -> Result<Option<String>, ShotError> {
+    if line == "NONE" {
+        return Ok(None);
+    }
+    if let Some(rest) = line.strip_prefix("TEXT ") {
+        use base64::Engine as _;
+        let text = base64::engine::general_purpose::STANDARD
+            .decode(rest.trim())
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .ok_or_else(|| ShotError::BadReply(line.to_owned()))?;
+        return Ok(Some(text));
+    }
+    if let Some(rest) = line.strip_prefix("ERROR ") {
+        use base64::Engine as _;
+        let message = base64::engine::general_purpose::STANDARD
+            .decode(rest.trim())
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .unwrap_or_else(|| "常驻助手返回未知错误".to_owned());
+        return Err(ShotError::Worker(message));
+    }
+    Err(ShotError::BadReply(line.to_owned()))
+}
+
 /// 确保助手进程已启动并就绪（加载 .NET、编译遮罩窗口、安装鼠标钩子完成），
 /// 并把当前的长按阈值与守卫开关同步过去。
 fn ensure_worker(slot: &mut Option<Worker>) -> Result<(), ShotError> {
@@ -980,6 +1164,30 @@ mod tests {
         assert_eq!(parse_long_press("LONGPRESS x y"), None);
         assert_eq!(parse_long_press("OK 1 2"), None);
         assert_eq!(parse_long_press("LONGPRESS"), None);
+    }
+
+    #[test]
+    fn parses_selection_copy_replies() {
+        assert_eq!(parse_selection_reply("NONE").expect("none"), None);
+        use base64::Engine as _;
+        let encoded = base64::engine::general_purpose::STANDARD.encode("选中的中文文本");
+        assert_eq!(
+            parse_selection_reply(&format!("TEXT {encoded}")).expect("text"),
+            Some("选中的中文文本".to_owned())
+        );
+        let err = parse_selection_reply(&format!("ERROR {encoded}")).expect_err("错误应透传");
+        assert!(
+            matches!(&err, ShotError::Worker(msg) if msg == "选中的中文文本"),
+            "{err}"
+        );
+        assert!(matches!(
+            parse_selection_reply("TEXT !!!"),
+            Err(ShotError::BadReply(_))
+        ));
+        assert!(matches!(
+            parse_selection_reply("WHAT"),
+            Err(ShotError::BadReply(_))
+        ));
     }
 
     #[cfg(windows)]

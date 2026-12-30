@@ -23,6 +23,7 @@ pub fn builtin_plugins() -> Vec<Arc<dyn ActionPlugin>> {
         Arc::new(OpenPlugin),
         Arc::new(ShellPlugin),
         Arc::new(ClipboardPlugin),
+        Arc::new(SelectionPlugin),
         Arc::new(WaitPlugin),
         Arc::new(HttpPlugin),
         Arc::new(ScreenshotPlugin),
@@ -448,16 +449,82 @@ impl ActionPlugin for ClipboardPlugin {
 
     fn execute(&self, params: &Value, _ctx: &ExecContext<'_>) -> Result<String, PluginError> {
         let trim = param_bool(params, "trim").unwrap_or(true);
-        let mut clipboard = arboard::Clipboard::new()
-            .map_err(|e| PluginError::Execution(format!("无法访问系统剪贴板：{e}")))?;
-        let raw = match clipboard.get_text() {
-            Ok(text) => text,
-            Err(arboard::Error::ContentNotAvailable) => {
-                return Err(PluginError::Execution("剪贴板中没有文本内容".to_owned()));
-            }
-            Err(e) => return Err(PluginError::Execution(format!("读取剪贴板失败：{e}"))),
-        };
+        let raw = read_clipboard_text()?;
         normalize_clipboard_text(&raw, trim)
+    }
+
+    fn origin(&self) -> PluginOrigin {
+        PluginOrigin::Builtin
+    }
+}
+
+/// 读取系统剪贴板中的文本；剪贴板为空 / 非文本或访问失败时返回中文错误。
+fn read_clipboard_text() -> Result<String, PluginError> {
+    let mut clipboard = arboard::Clipboard::new()
+        .map_err(|e| PluginError::Execution(format!("无法访问系统剪贴板：{e}")))?;
+    match clipboard.get_text() {
+        Ok(text) => Ok(text),
+        Err(arboard::Error::ContentNotAvailable) => {
+            Err(PluginError::Execution("剪贴板中没有文本内容".to_owned()))
+        }
+        Err(e) => Err(PluginError::Execution(format!("读取剪贴板失败：{e}"))),
+    }
+}
+
+/// 动作触发后、模拟复制前等待面板窗口隐藏并把焦点还给原窗口的时间（毫秒）。
+const SELECTION_SETTLE_MS: u64 = 180;
+/// 模拟 Ctrl+C 后等待目标窗口写入剪贴板的最长时间（毫秒）。
+const SELECTION_COPY_WAIT_MS: u64 = 260;
+
+/// 读取选中文本：优先读取当前窗口鼠标选中的文本（模拟 Ctrl+C），没有选中时退回剪贴板，
+/// 两者都没有则取消动作（后续步骤不执行、不弹错误）。
+pub struct SelectionPlugin;
+
+impl ActionPlugin for SelectionPlugin {
+    fn id(&self) -> &str {
+        "selection"
+    }
+
+    fn name(&self) -> &str {
+        "读取选中文本"
+    }
+
+    fn description(&self) -> &str {
+        "优先读取当前窗口鼠标选中的文本（向此前台窗口模拟 Ctrl+C，读取后还原原剪贴板）；没有选中时退回剪贴板；两者都没有则取消动作（后续步骤不执行、不弹错误）"
+    }
+
+    fn params(&self) -> Vec<ParamSpec> {
+        vec![ParamSpec::new("trim", "去掉首尾空白", ParamKind::Bool)
+            .help("默认开启：去掉文本首尾的空格、制表符与换行，方便直接拼进网址")]
+    }
+
+    fn execute(&self, params: &Value, ctx: &ExecContext<'_>) -> Result<String, PluginError> {
+        let trim = param_bool(params, "trim").unwrap_or(true);
+        // 先等面板窗口隐藏、焦点回到用户原来的窗口，再让常驻助手发送 Ctrl+C
+        if !ctx.sleep_interruptible(SELECTION_SETTLE_MS) {
+            return Err(PluginError::Cancelled);
+        }
+        let selected =
+            match crate::helper::copy_selection(Duration::from_millis(SELECTION_COPY_WAIT_MS)) {
+                Ok(text) => text,
+                Err(e) => {
+                    log::warn!("读取选中文本失败，改用剪贴板：{e}");
+                    None
+                }
+            };
+        if let Some(text) = selected.and_then(|raw| normalize_clipboard_text(&raw, trim).ok()) {
+            return Ok(text);
+        }
+        // 没有选中内容 → 退回剪贴板
+        log::debug!("没有读取到选中文本，改用剪贴板内容");
+        let clipboard = read_clipboard_text()
+            .ok()
+            .and_then(|raw| normalize_clipboard_text(&raw, trim).ok());
+        match clipboard {
+            Some(text) => Ok(text),
+            // 剪贴板也没有文本：取消动作，后续步骤不执行，界面安静收场
+            None => Err(PluginError::Cancelled),
+        }
     }
 
     fn origin(&self) -> PluginOrigin {
@@ -1145,6 +1212,12 @@ mod tests {
         assert!(normalize_clipboard_text("", false).is_err());
         // 真实读取依赖桌面剪贴板，仅验证不会 panic / 以中文错误返回。
         let _ = plugin.execute(&json!({}), &ctx);
+
+        let selection = SelectionPlugin;
+        assert_eq!(selection.id(), "selection");
+        assert!(selection.validate(&json!({})).is_ok());
+        assert!(selection.validate(&json!({"trim": false})).is_ok());
+        assert!(selection.validate(&json!({"trim": "maybe"})).is_err());
     }
 
     #[test]
