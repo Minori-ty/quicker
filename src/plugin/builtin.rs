@@ -616,9 +616,9 @@ impl ActionPlugin for ScreenshotPlugin {
             .unwrap_or(0);
         let path = dir.join(format!("quicker-shot-{stamp}.png"));
         // 交给程序启动时预热好的常驻截图助手：只发一行请求，遮罩通常一两百毫秒内出现
-        match crate::shot::capture(&path, crate::shot::CAPTURE_TIMEOUT) {
-            Ok(crate::shot::ShotReply::Cancelled) => Err(PluginError::Cancelled),
-            Ok(crate::shot::ShotReply::Ok { width, height }) => {
+        match crate::helper::capture(&path, crate::helper::CAPTURE_TIMEOUT) {
+            Ok(crate::helper::ShotReply::Cancelled) => Err(PluginError::Cancelled),
+            Ok(crate::helper::ShotReply::Ok { width, height }) => {
                 let meta = std::fs::metadata(&path).map_err(|e| {
                     PluginError::Execution(format!("截图失败：未生成图片文件（{e}）"))
                 })?;

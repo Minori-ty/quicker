@@ -763,8 +763,9 @@ impl QuickerApp {
             self.set_toast(ToastKind::Error, err);
         }
         if intent.long_press_changed {
-            self.watcher
-                .set_threshold(self.config.settings.long_press_ms);
+            let ms = self.config.settings.long_press_ms;
+            self.watcher.set_threshold(ms);
+            crate::helper::set_threshold(ms);
         }
         if intent.theme_changed {
             self.apply_theme();

@@ -21,6 +21,7 @@ pub mod autostart;
 pub mod config;
 pub mod error;
 pub mod executor;
+mod helper;
 pub mod hotkey;
 pub mod icon;
 pub mod installed;
@@ -28,7 +29,6 @@ pub mod model;
 pub mod net;
 pub mod plugin;
 mod ps;
-mod shot;
 
 /// 程序版本（取自 Cargo.toml）。
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -230,6 +230,17 @@ impl QuickerApp {
             ctx_hot.request_repaint();
         });
 
+        // 长按右键由常驻助手的鼠标钩子识别（守卫期间它吞掉了右键按下，轮询线程看不到这次按下），
+        // 助手主动发出 LONGPRESS 后，经同一个 HotkeyShow 事件交给界面线程处理。
+        let tx_press = tx.clone();
+        let ctx_press = ctx.clone();
+        crate::helper::set_long_press_callback(move |x, y| {
+            if tx_press.send(AppEvent::HotkeyShow { x, y }).is_err() {
+                log::debug!("事件接收端已关闭，忽略长按事件");
+            }
+            ctx_press.request_repaint();
+        });
+
         let tray = match tray::TrayHandle::install(tx.clone(), ctx.clone()) {
             Ok(handle) => Some(handle),
             Err(e) => {
@@ -272,8 +283,9 @@ impl QuickerApp {
                 expires_at: 10.0,
             });
         }
-        // 后台预热常驻截图助手（加载 .NET + 编译双缓冲遮罩窗口），第一次框选截图无需再等几秒
-        crate::shot::prewarm();
+        // 后台预热常驻助手（加载 .NET + 编译双缓冲遮罩窗口 + 安装右键松开钩子）
+        crate::helper::set_threshold(app.config.settings.long_press_ms);
+        crate::helper::prewarm();
         app
     }
 
@@ -357,6 +369,8 @@ impl QuickerApp {
         self.mode = Mode::Panel;
         self.panel.reset_for_open();
         self.watcher.set_suppressed(true);
+        // 面板可见时关闭「吞掉长按右键松开」：面板内右键与长按右键保持原生行为
+        crate::helper::set_guard(false);
         self.last_panel_pos = Some(pos);
         // 先把「目标位置」的物理矩形同步给输入监听线程，而不是等下一帧从窗口读回实际位置：
         // 窗口移动是异步的，刚显示时 egui 读到的 outer_rect 可能还是旧位置/过渡值，
@@ -417,8 +431,9 @@ impl QuickerApp {
         self.panel.menu = None;
         self.last_panel_rect = None;
         self.panel_returns_to = None;
-        // 管理面板打开时仍允许长按右键呼出快捷面板，所以不暂停长按检测
+        // 管理面板打开时仍允许长按右键呼出快捷面板，所以不暂停长按检测，并开启右键松开守卫
         self.watcher.set_suppressed(false);
+        crate::helper::set_guard(true);
         self.watcher.set_outside_close(None);
         self.manager.on_open(page, &self.secrets);
         // 管理面板是普通窗口：不置顶（允许其他软件点击前置），显示在任务栏中
@@ -441,6 +456,7 @@ impl QuickerApp {
         self.last_panel_rect = None;
         self.panel_returns_to = None;
         self.watcher.set_suppressed(true);
+        crate::helper::set_guard(false);
         self.watcher.set_outside_close(None);
         self.manager.form = Some(form);
         self.manager.edit_ai_prompt.clear();
@@ -490,6 +506,7 @@ impl QuickerApp {
         self.last_panel_rect = None;
         self.panel_returns_to = None;
         self.watcher.set_suppressed(false);
+        crate::helper::set_guard(true);
         self.watcher.set_outside_close(None);
         self.last_sent_size = None;
         self.ctx.send_viewport_cmd(ViewportCommand::Visible(false));
