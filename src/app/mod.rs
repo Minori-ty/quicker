@@ -31,7 +31,7 @@ use crate::model::{next_action_id, Config, MAX_NAME_CHARS};
 use crate::plugin::PluginRegistry;
 
 pub use manager::{ManagerPage, ManagerUi};
-pub use panel::PanelUi;
+pub use panel::{panel_window_size, PanelUi};
 pub use theme::Palette;
 pub use widgets::{Toast, ToastKind};
 
@@ -90,6 +90,8 @@ pub enum AppEvent {
         /// 提取结果。
         result: Result<crate::model::IconImage, crate::error::IconError>,
     },
+    /// 重复启动 exe：后来者通知已运行的实例打开管理面板。
+    OpenManagerRequested,
     /// 已安装软件扫描结束（「打开软件」选择列表）。
     AppsLoaded {
         /// 扫描请求序号（用于丢弃过期结果）。
@@ -287,6 +289,18 @@ impl QuickerApp {
         crate::helper::set_threshold(app.config.settings.long_press_ms);
         crate::helper::prewarm();
         app
+    }
+
+    /// 接管单实例监听：后续启动的实例发来「打开管理面板」请求时交给界面线程处理。
+    pub fn attach_single_instance(&mut self, primary: crate::single::PrimaryInstance) {
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        primary.start_listener(move || {
+            if tx.send(AppEvent::OpenManagerRequested).is_err() {
+                log::debug!("事件接收端已关闭，忽略重复启动通知");
+            }
+            ctx.request_repaint();
+        });
     }
 
     fn now(&self) -> f64 {
@@ -673,6 +687,13 @@ impl QuickerApp {
                 self.dismiss_panel();
             }
             AppEvent::Tray(action) => self.handle_tray_action(action),
+            AppEvent::OpenManagerRequested => {
+                log::info!("检测到重复启动：打开管理面板");
+                match self.mode {
+                    Mode::Manager => self.bring_to_front(),
+                    _ => self.open_manager(ManagerPage::AiCreate),
+                }
+            }
             AppEvent::IconExtracted { action_id, result } => match result {
                 Ok(image) => {
                     // 只补全仍存在且尚未选定图标的动作（期间用户可能已删除或手动改了图标）

@@ -27,29 +27,29 @@ use crate::model::{
     next_action_id, Accent, Action, IconId, Step, GRID_COLS, GRID_ROWS, MAX_ACTIONS,
 };
 
-/// 面板内边距。
-pub const PANEL_PAD: f32 = 18.0;
-/// 单个方格宽。
-pub const TILE_W: f32 = 86.0;
+/// 面板内边距（紧凑网格：四周只留很窄的边）。
+pub const PANEL_PAD: f32 = 8.0;
+/// 单个方格宽（接近正方形，紧凑排列）。
+pub const TILE_W: f32 = 100.0;
 /// 单个方格高。
-pub const TILE_H: f32 = 96.0;
-/// 方格间距。
-pub const TILE_GAP: f32 = 10.0;
+pub const TILE_H: f32 = 94.0;
+/// 方格间距（紧凑网格只留细缝）。
+pub const TILE_GAP: f32 = 4.0;
 /// 标题区高度。
-pub const PANEL_HEADER_H: f32 = 54.0;
+pub const PANEL_HEADER_H: f32 = 46.0;
 /// 底部提示区高度。
-pub const PANEL_FOOTER_H: f32 = 34.0;
+pub const PANEL_FOOTER_H: f32 = 24.0;
 
 /// 计算面板窗口的尺寸：固定 4×4 网格，窗口与可见面板等大（圆角、边框与投影由系统窗口框架绘制）。
 ///
-/// 宽 = 18×2 + 4×86 + 3×10 = 410；高 = 54 + 4×96 + 3×10 + 34 + 6 = 508。
+/// 宽 = 8×2 + 4×100 + 3×4 = 428；高 = 46 + 4×94 + 3×4 + 24 + 4 = 462。
 #[must_use]
 pub fn panel_window_size() -> eframe::egui::Vec2 {
     let cols = GRID_COLS as f32;
     let rows = GRID_ROWS as f32;
     let width = PANEL_PAD * 2.0 + cols * TILE_W + (cols - 1.0) * TILE_GAP;
     let grid_h = rows * TILE_H + (rows - 1.0) * TILE_GAP;
-    let height = PANEL_HEADER_H + grid_h + PANEL_FOOTER_H + 6.0;
+    let height = PANEL_HEADER_H + grid_h + PANEL_FOOTER_H + 4.0;
     vec2(width, height)
 }
 
@@ -230,49 +230,41 @@ fn paint_tile(p: &Painter, pal: &Palette, rect: Rect, t: f32, pressed: bool, fac
         name,
         accent,
     } = face;
-    let lift = if pressed { -0.5 } else { -1.5 * t };
-    let r = rect.translate(vec2(0.0, lift));
-    if t > 0.01 {
-        let sh = Shadow {
-            offset: [0, 6],
-            blur: 16,
-            spread: 0,
-            color: pal.fade(pal.shadow, t * 0.85),
-        };
-        p.add(sh.as_shape(r, CornerRadius::same(14)));
-    }
+    // 紧凑方格：贴在一起的平面小块，不投影、不上浮，悬停只改底色与描边（与 Quicker 类似的紧凑网格观感）
     let mut bg = mix(pal.surface_raised, pal.surface_hover, t);
     if pressed {
         bg = mix(bg, pal.surface, 0.22);
     }
     let border = mix(pal.border, accent.border, t);
     p.rect(
-        r,
-        CornerRadius::same(14),
+        rect,
+        CornerRadius::same(9),
         bg,
         Stroke::new(1.0, border),
         StrokeKind::Inside,
     );
 
-    let chip = Rect::from_center_size(pos2(r.center().x, r.top() + 14.0 + 19.0), vec2(38.0, 38.0));
-    let chip_bg = mix(accent.soft, accent.soft_hover, t);
-    p.rect(
-        chip,
-        CornerRadius::same(12),
-        chip_bg,
-        Stroke::new(1.0, pal.fade(accent.border, 0.7 + 0.3 * t)),
-        StrokeKind::Inside,
-    );
+    let icon_center = pos2(rect.center().x, rect.top() + 33.0);
     if let Some(texture) = bitmap {
-        icons::paint_bitmap(p, chip.center(), 24.0, texture);
+        // 软件自带图标直接放大显示（不再套彩色底块）
+        icons::paint_bitmap(p, icon_center, 40.0, texture);
     } else {
-        draw_icon(p, chip.center(), 19.0, *glyph, accent.text, 1.8);
+        let chip = Rect::from_center_size(icon_center, vec2(42.0, 42.0));
+        let chip_bg = mix(accent.soft, accent.soft_hover, t);
+        p.rect(
+            chip,
+            CornerRadius::same(11),
+            chip_bg,
+            Stroke::new(1.0, pal.fade(accent.border, 0.55 + 0.45 * t)),
+            StrokeKind::Inside,
+        );
+        draw_icon(p, icon_center, 23.0, *glyph, accent.text, 1.9);
     }
 
     let font = theme::font_body(12.0);
-    let fitted = icons::fit_text(p, name, font.clone(), TILE_W - 12.0);
+    let fitted = icons::fit_text(p, name, font.clone(), TILE_W - 10.0);
     p.text(
-        pos2(r.center().x, chip.bottom() + 15.0),
+        pos2(rect.center().x, rect.bottom() - 17.0),
         Align2::CENTER_CENTER,
         fitted,
         font,
@@ -281,32 +273,30 @@ fn paint_tile(p: &Painter, pal: &Palette, rect: Rect, t: f32, pressed: bool, fac
 }
 
 fn paint_empty_slot(p: &Painter, pal: &Palette, rect: Rect, t: f32) {
-    // 静止态：浅色主题用实色 surface_raised，深色主题半透明弱化；悬停时整格变亮并浮现「＋」。
+    // 静止态：比已占用方格更淡的浅色块（深色主题半透明弱化）；悬停时整格变亮并浮现「＋」。
     let base = if pal.is_dark {
-        pal.fade(pal.surface_raised, 0.42)
+        pal.fade(pal.surface_raised, 0.34)
     } else {
-        pal.surface_raised
+        mix(pal.surface_raised, pal.border, 0.38)
     };
-    let lift = -1.5 * t;
-    let r = rect.translate(vec2(0.0, lift));
     let fill = mix(base, pal.surface_hover, t);
     let border = pal.fade(pal.accent_soft(130), t);
     p.rect(
-        r,
-        CornerRadius::same(14),
+        rect,
+        CornerRadius::same(9),
         fill,
         Stroke::new(1.0, border),
         StrokeKind::Inside,
     );
 
-    let center = pos2(r.center().x, r.center().y);
+    let center = rect.center();
     // 静止态的小圆点随悬停淡出
     if t < 0.99 {
         p.circle_filled(center, 2.5, pal.fade(pal.border_strong, (1.0 - t) * 0.85));
     }
     // 悬停态浮现的「＋」图标底与图形
     if t > 0.01 {
-        let chip = Rect::from_center_size(center, vec2(36.0, 36.0));
+        let chip = Rect::from_center_size(center, vec2(38.0, 38.0));
         p.rect(
             chip,
             CornerRadius::same(12),
@@ -317,7 +307,7 @@ fn paint_empty_slot(p: &Painter, pal: &Palette, rect: Rect, t: f32) {
         draw_icon(
             p,
             center,
-            18.0,
+            19.0,
             Glyph::Plus,
             pal.fade(pal.accent_text, t),
             1.9,
@@ -383,24 +373,24 @@ impl QuickerApp {
         }
 
         // ---------- 标题区 ----------
-        let header_top = panel.top() + 12.0;
+        let header_top = panel.top() + 9.0;
         let logo = Rect::from_min_size(
-            pos2(panel.left() + PANEL_PAD, header_top + 2.0),
-            vec2(30.0, 30.0),
+            pos2(panel.left() + PANEL_PAD + 2.0, header_top + 2.0),
+            vec2(26.0, 26.0),
         );
-        painter.rect_filled(logo, CornerRadius::same(9), pal.accent);
+        painter.rect_filled(logo, CornerRadius::same(8), pal.accent);
         draw_icon(
             &painter,
             logo.center(),
-            17.0,
+            15.0,
             Glyph::Bolt,
             pal.on_accent,
-            2.0,
+            1.9,
         );
 
-        let title_font = theme::font_semibold(15.5);
+        let title_font = theme::font_semibold(15.0);
         let title_galley = painter.layout_no_wrap("快捷面板".to_owned(), title_font, pal.text);
-        let title_pos = pos2(logo.right() + 10.0, logo.center().y);
+        let title_pos = pos2(logo.right() + 8.0, logo.center().y);
         let title_w = title_galley.size().x;
         painter.galley(
             pos2(title_pos.x, title_pos.y - title_galley.size().y / 2.0),
@@ -408,17 +398,17 @@ impl QuickerApp {
             pal.text,
         );
         painter.text(
-            pos2(title_pos.x + title_w + 8.0, title_pos.y + 1.0),
+            pos2(title_pos.x + title_w + 7.0, title_pos.y + 1.0),
             Align2::LEFT_CENTER,
             format!("{} / {MAX_ACTIONS}", self.config.actions.len()),
-            theme::font_body(11.5),
+            theme::font_body(11.0),
             pal.text_faint,
         );
 
         // 「管理」按钮
         let manage_rect = Rect::from_min_size(
-            pos2(panel.right() - PANEL_PAD - 70.0, header_top + 2.0),
-            vec2(70.0, 30.0),
+            pos2(panel.right() - PANEL_PAD - 62.0, header_top + 1.0),
+            vec2(62.0, 28.0),
         );
         let manage_resp = ui
             .interact(
@@ -433,35 +423,35 @@ impl QuickerApp {
         }
         painter.rect(
             manage_rect,
-            CornerRadius::same(9),
+            CornerRadius::same(8),
             pal.tint(pal.text, (mt * 22.0) as u8),
             Stroke::NONE,
             StrokeKind::Inside,
         );
         draw_icon(
             &painter,
-            pos2(manage_rect.left() + 20.0, manage_rect.center().y),
-            15.0,
+            pos2(manage_rect.left() + 18.0, manage_rect.center().y),
+            14.0,
             Glyph::Gear,
             mix(pal.text_muted, pal.text, mt),
-            1.7,
+            1.6,
         );
         painter.text(
-            pos2(manage_rect.left() + 32.0, manage_rect.center().y),
+            pos2(manage_rect.left() + 29.0, manage_rect.center().y),
             Align2::LEFT_CENTER,
             "管理",
-            theme::font_body(12.5),
+            theme::font_body(12.0),
             mix(pal.text_muted, pal.text, mt),
         );
 
         // ---------- 拖动面板：标题区（管理按钮左侧）与底部提示区 ----------
         let drag_header = Rect::from_min_max(
-            pos2(panel.left() + 6.0, panel.top() + 6.0),
+            pos2(panel.left() + 6.0, panel.top() + 4.0),
             pos2(manage_rect.left() - 4.0, panel.top() + PANEL_HEADER_H - 2.0),
         );
         let drag_footer = Rect::from_min_max(
             pos2(panel.left() + PANEL_PAD, panel.bottom() - PANEL_FOOTER_H),
-            pos2(panel.right() - PANEL_PAD, panel.bottom() - 4.0),
+            pos2(panel.right() - PANEL_PAD, panel.bottom() - 3.0),
         );
         let mut drag_started = false;
         for (salt, rect) in [
@@ -564,7 +554,7 @@ impl QuickerApp {
                 ),
                 Align2::CENTER_CENTER,
                 "左键运行 · 右键编辑 / 删除 · 拖动标题移动 · Esc 关闭",
-                theme::font_body(11.0),
+                theme::font_body(10.5),
                 pal.text_faint,
             );
         }
@@ -839,7 +829,9 @@ impl QuickerApp {
     fn ui_app_picker(&mut self, ui: &mut Ui, pal: &Palette, panel: Rect) {
         let ctx = ui.ctx().clone();
         let painter = ui.painter().clone();
-        let pad = PANEL_PAD;
+        // 软件选择浮层沿用宽松内边距（不随主面板的紧凑网格缩小）
+        let pad = 18.0;
+        let picker_header_h = 54.0;
 
         // ---------- 标题区 ----------
         let header_top = panel.top() + 12.0;
@@ -905,7 +897,10 @@ impl QuickerApp {
         // 标题区可拖动（取消按钮左侧）
         let drag_rect = Rect::from_min_max(
             pos2(panel.left() + 6.0, panel.top() + 6.0),
-            pos2(cancel_rect.left() - 4.0, panel.top() + PANEL_HEADER_H - 2.0),
+            pos2(
+                cancel_rect.left() - 4.0,
+                panel.top() + picker_header_h - 2.0,
+            ),
         );
         let drag_resp = ui.interact(
             drag_rect,
@@ -921,7 +916,7 @@ impl QuickerApp {
 
         let inner_left = panel.left() + pad;
         let inner_w = panel.width() - pad * 2.0;
-        let search_top = panel.top() + PANEL_HEADER_H;
+        let search_top = panel.top() + picker_header_h;
         let footer_h = 46.0;
         let list_rect = Rect::from_min_max(
             pos2(inner_left, search_top + 40.0),
@@ -1245,8 +1240,8 @@ mod tests {
 
     #[test]
     fn window_size_is_fixed_4x4() {
-        // 4 列 4 行：宽 = 18*2 + 4*86 + 3*10 = 410；高 = 54 + 4*96 + 3*10 + 34 + 6 = 508
-        assert_eq!(panel_window_size(), vec2(410.0, 508.0));
+        // 4 列 4 行：宽 = 8*2 + 4*100 + 3*4 = 428；高 = 46 + 4*94 + 3*4 + 24 + 4 = 462
+        assert_eq!(panel_window_size(), vec2(428.0, 462.0));
         assert_eq!(MAX_ACTIONS, GRID_COLS * GRID_ROWS);
         assert_eq!(MAX_ACTIONS, 16);
     }
@@ -1315,7 +1310,7 @@ mod tests {
         assert_eq!(top_left, pos2(8.0, 8.0));
 
         let bottom_right = clamp_menu_pos(pos2(9999.0, 9999.0), panel, 200.0, 240.0);
-        assert_eq!(bottom_right, pos2(410.0 - 8.0 - 200.0, 508.0 - 8.0 - 240.0));
+        assert_eq!(bottom_right, pos2(428.0 - 8.0 - 200.0, 462.0 - 8.0 - 240.0));
     }
 
     #[test]

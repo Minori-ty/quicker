@@ -29,6 +29,7 @@ pub mod model;
 pub mod net;
 pub mod plugin;
 mod ps;
+pub mod single;
 
 /// 程序版本（取自 Cargo.toml）。
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

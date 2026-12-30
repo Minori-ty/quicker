@@ -10,6 +10,7 @@ use quicker_panel::app::QuickerApp;
 use quicker_panel::autostart;
 use quicker_panel::config::{resolve_api_key, ConfigStore, API_KEY_ENV};
 use quicker_panel::plugin::PluginRegistry;
+use quicker_panel::single;
 use quicker_panel::VERSION;
 
 /// 窗口 / 任务栏图标（64×64 原始 RGBA），由 `assets/icon_64.rgba` 编译期嵌入。
@@ -42,6 +43,14 @@ fn main() -> eframe::Result {
         None => {}
     }
 
+    // 单实例：已经有实例在运行时，只需通知它打开管理面板，本进程直接退出
+    let store = ConfigStore::discover();
+    let primary = match single::acquire(store.root()) {
+        single::InstanceRole::Secondary => return Ok(()),
+        single::InstanceRole::Primary(primary) => primary,
+    };
+
+    let panel_size = quicker_panel::app::panel_window_size();
     let options = eframe::NativeOptions {
         // 说明：窗口默认不属于置顶（管理面板允许被其他软件点击前置），置顶只在浮窗面板模式下
         // 通过 WindowLevel::AlwaysOnTop 动态切换；窗口需显示在任务栏中（管理面板可最小化 / 从任务栏恢复）。
@@ -58,8 +67,8 @@ fn main() -> eframe::Result {
                 height: 64,
             })
             .with_drag_and_drop(false)
-            // 初始尺寸 / 位置与面板首帧一致（410×508 居中），避免首次显示瞬间出现尺寸跳变
-            .with_inner_size([410.0, 508.0]),
+            // 初始尺寸 / 位置与面板首帧一致（居中），避免首次显示瞬间出现尺寸跳变
+            .with_inner_size([panel_size.x, panel_size.y]),
         centered: true,
         ..Default::default()
     };
@@ -67,7 +76,11 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "quicker-panel",
         options,
-        Box::new(|cc| Ok(Box::new(QuickerApp::new(cc)))),
+        Box::new(move |cc| {
+            let mut app = QuickerApp::new(cc);
+            app.attach_single_instance(primary);
+            Ok(Box::new(app))
+        }),
     )
 }
 
