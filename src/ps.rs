@@ -56,8 +56,14 @@ pub fn run_script(
     timeout: Duration,
 ) -> Result<PsOutput, PsError> {
     use std::io::Read as _;
+    use std::os::windows::process::CommandExt as _;
+
+    // 本程序是 GUI 进程（windows 子系统），直接启动控制台程序（powershell.exe）会弹出黑色终端窗口；
+    // CREATE_NO_WINDOW 让它不创建控制台窗口，避免选择程序后终端一闪而过。
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     let mut command = Command::new("powershell.exe");
+    command.creation_flags(CREATE_NO_WINDOW);
     command.args([
         "-NoProfile",
         "-NonInteractive",

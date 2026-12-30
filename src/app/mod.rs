@@ -99,8 +99,10 @@ pub(super) enum Mode {
     Hidden,
     /// 浮窗面板。
     Panel,
-    /// 管理窗口。
+    /// 管理窗口（新建组合动作 / 设置）。
     Manager,
+    /// 独立的「编辑动作」窗口（右键方格编辑 / AI 草稿微调）。
+    Editor,
 }
 
 /// 为配置里缺少图标的「打开软件」简单动作补全软件自带图标；有改动返回 `true`。
@@ -378,8 +380,8 @@ impl QuickerApp {
         self.enter_panel(pos, size);
     }
 
-    /// 打开管理窗口并切到指定页面。
-    pub(super) fn open_manager(&mut self, page: ManagerPage, select: Option<String>) {
+    /// 打开管理窗口（新建组合动作 / 设置）并切到指定页面。
+    pub(super) fn open_manager(&mut self, page: ManagerPage) {
         let size = vec2(manager::MANAGER_W, manager::MANAGER_H);
         let vp = self.viewport_info();
         let mon = vp.monitor_size.unwrap_or(vec2(1440.0, 900.0));
@@ -392,9 +394,51 @@ impl QuickerApp {
         self.last_panel_rect = None;
         self.watcher.set_suppressed(true);
         self.watcher.set_outside_close(None);
-        self.manager
-            .on_open(page, &self.config, select.as_deref(), &self.secrets);
+        self.manager.on_open(page, &self.secrets);
         self.send_show_commands(pos, size);
+    }
+
+    /// 打开独立的「编辑动作」窗口并装入表单（右键方格编辑，或 AI 草稿「在编辑器中微调」）。
+    pub(super) fn open_editor_form(&mut self, form: manager::ActionForm) {
+        let size = vec2(manager::EDITOR_W, manager::EDITOR_H);
+        let vp = self.viewport_info();
+        let mon = vp.monitor_size.unwrap_or(vec2(1440.0, 900.0));
+        let pos = pos2(
+            ((mon.x - size.x) / 2.0).max(0.0),
+            ((mon.y - size.y) / 2.0).max(0.0),
+        );
+        self.mode = Mode::Editor;
+        self.panel.menu = None;
+        self.panel.create_menu = None;
+        self.panel.app_picker = None;
+        self.last_panel_rect = None;
+        self.watcher.set_suppressed(true);
+        self.watcher.set_outside_close(None);
+        self.manager.form = Some(form);
+        self.send_show_commands(pos, size);
+    }
+
+    /// 右键方格「编辑」：按动作 id 打开独立编辑窗口。
+    pub(super) fn open_action_editor(&mut self, action_id: &str) {
+        let Some(action) = self
+            .config
+            .actions
+            .iter()
+            .find(|a| a.id == action_id)
+            .cloned()
+        else {
+            return;
+        };
+        self.open_editor_form(manager::ActionForm::from_action(action, false));
+    }
+
+    /// 重新展示面板（回到上次位置，没有则居中）。
+    pub(super) fn show_panel_again(&mut self) {
+        let size = self.panel_size();
+        match self.last_panel_pos {
+            Some(pos) => self.enter_panel(pos, size),
+            None => self.show_panel_centered(),
+        }
     }
 
     /// 隐藏窗口并回到后台待命状态。
@@ -415,12 +459,8 @@ impl QuickerApp {
         match action {
             TrayAction::ShowPanel => match self.mode {
                 Mode::Hidden => self.show_panel_centered(),
-                Mode::Panel => {
-                    self.ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                    self.ctx.send_viewport_cmd(ViewportCommand::Focus);
-                }
-                // 管理窗口已在前台时不强行切回面板
-                Mode::Manager => {
+                // 面板 / 管理窗口 / 编辑窗口可见时不强行切换，只把当前窗口带到前台
+                Mode::Panel | Mode::Manager | Mode::Editor => {
                     self.ctx.send_viewport_cmd(ViewportCommand::Visible(true));
                     self.ctx.send_viewport_cmd(ViewportCommand::Focus);
                 }
@@ -430,7 +470,7 @@ impl QuickerApp {
                     self.ctx.send_viewport_cmd(ViewportCommand::Visible(true));
                     self.ctx.send_viewport_cmd(ViewportCommand::Focus);
                 }
-                _ => self.open_manager(ManagerPage::Actions, None),
+                _ => self.open_manager(ManagerPage::AiCreate),
             },
             TrayAction::Quit => {
                 self.ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -671,6 +711,10 @@ impl eframe::App for QuickerApp {
                         return;
                     }
                 }
+                Mode::Editor => {
+                    self.hide_window();
+                    return;
+                }
                 Mode::Hidden => {}
             }
         }
@@ -706,6 +750,11 @@ impl eframe::App for QuickerApp {
                 self.watcher.set_outside_close(None);
                 self.ui_manager(ui);
             }
+            Mode::Editor => {
+                // 独立编辑窗口不响应「点击外部关闭」
+                self.watcher.set_outside_close(None);
+                self.ui_editor(ui);
+            }
             Mode::Hidden => {}
         }
 
@@ -713,6 +762,7 @@ impl eframe::App for QuickerApp {
         let desired = match self.mode {
             Mode::Panel => self.panel_size(),
             Mode::Manager => vec2(manager::MANAGER_W, manager::MANAGER_H),
+            Mode::Editor => vec2(manager::EDITOR_W, manager::EDITOR_H),
             Mode::Hidden => Vec2::ZERO,
         };
         if self.mode != Mode::Hidden && self.last_sent_size != Some(desired) {

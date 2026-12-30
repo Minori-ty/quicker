@@ -1,8 +1,11 @@
-//! 管理窗口：侧栏导航 + 四个页面（动作库 / AI 新建 / 插件 / 设置）。
+//! 管理窗口（新建组合动作 / 设置）与独立的「编辑动作」窗口。
 //!
 //! 页面绘制函数是「纯视图 + 返回意图」的形式：它们只借用状态并返回用户触发的操作，
-//! 由 [`QuickerApp::ui_manager`] 统一应用（持久化、切换页面、启动后台任务等），
-//! 这样既避免借用冲突，也让页面逻辑易于阅读。
+//! 由 [`QuickerApp::ui_manager`] / [`QuickerApp::ui_editor`] 统一应用（持久化、切换页面、
+//! 启动后台任务等），这样既避免借用冲突，也让页面逻辑易于阅读。
+//!
+//! 动作不再有独立的「动作库」列表页：面板上的每个方格就是动作，右键方格 → 编辑会打开
+//! 独立的编辑窗口（[`page_editor`]）只编辑该动作。
 
 use std::path::Path;
 
@@ -31,6 +34,10 @@ use crate::plugin::{
 pub const MANAGER_W: f32 = 960.0;
 /// 管理窗口固定高度。
 pub const MANAGER_H: f32 = 660.0;
+/// 独立「编辑动作」窗口固定宽度。
+pub const EDITOR_W: f32 = 760.0;
+/// 独立「编辑动作」窗口固定高度。
+pub const EDITOR_H: f32 = 680.0;
 const SIDEBAR_W: f32 = 224.0;
 const PAD: f32 = 24.0;
 const HEADER_AREA: f32 = 78.0;
@@ -38,27 +45,20 @@ const HEADER_AREA: f32 = 78.0;
 /// 管理窗口的页面。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ManagerPage {
-    /// 动作库（列表 + 编辑器）。
-    #[default]
-    Actions,
     /// 用 AI 新建组合动作。
+    #[default]
     AiCreate,
     /// 设置与配置迁移。
     Settings,
 }
 
 impl ManagerPage {
-    const ALL: [ManagerPage; 3] = [
-        ManagerPage::Actions,
-        ManagerPage::AiCreate,
-        ManagerPage::Settings,
-    ];
+    const ALL: [ManagerPage; 2] = [ManagerPage::AiCreate, ManagerPage::Settings];
 
     /// 侧栏显示名。
     #[must_use]
     pub fn label(self) -> &'static str {
         match self {
-            ManagerPage::Actions => "动作库",
             ManagerPage::AiCreate => "新建组合动作",
             ManagerPage::Settings => "设置",
         }
@@ -66,7 +66,6 @@ impl ManagerPage {
 
     fn icon(self) -> Glyph {
         match self {
-            ManagerPage::Actions => Glyph::Grid,
             ManagerPage::AiCreate => Glyph::Sparkles,
             ManagerPage::Settings => Glyph::Gear,
         }
@@ -128,9 +127,7 @@ impl ActionForm {
 pub struct ManagerUi {
     /// 当前页面。
     pub page: ManagerPage,
-    /// 动作库中选中的动作 id。
-    pub selected: Option<String>,
-    /// 动作编辑器表单。
+    /// 独立编辑窗口的表单（右键方格「编辑」或 AI 草稿微调时装入）。
     pub form: Option<ActionForm>,
     /// AI 需求输入。
     pub ai_prompt: String,
@@ -152,7 +149,6 @@ impl Default for ManagerUi {
     fn default() -> Self {
         Self {
             page: ManagerPage::default(),
-            selected: None,
             form: None,
             ai_prompt: String::new(),
             ai_state: AiState::Idle,
@@ -167,13 +163,7 @@ impl Default for ManagerUi {
 
 impl ManagerUi {
     /// 打开管理窗口时的状态初始化。
-    pub fn on_open(
-        &mut self,
-        page: ManagerPage,
-        config: &Config,
-        select: Option<&str>,
-        secrets: &Secrets,
-    ) {
+    pub fn on_open(&mut self, page: ManagerPage, secrets: &Secrets) {
         self.page = page;
         self.confirm_import = None;
         self.key_draft = secrets.deepseek_api_key.clone();
@@ -181,33 +171,6 @@ impl ManagerUi {
         // 开机自启动状态直接从当前用户注册表读取（每次打开管理窗口刷新一次）
         self.autostart =
             crate::autostart::current_exe().is_ok_and(|exe| crate::autostart::is_enabled(&exe));
-        if page == ManagerPage::Actions {
-            match select {
-                Some(id) if config.index_of(id).is_some() => self.select(config, id),
-                _ => {
-                    let keep = self
-                        .selected
-                        .as_deref()
-                        .filter(|id| config.index_of(id).is_some())
-                        .map(str::to_owned);
-                    match keep.or_else(|| config.actions.first().map(|a| a.id.clone())) {
-                        Some(id) => self.select(config, &id),
-                        None => {
-                            self.selected = None;
-                            self.form = None;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// 选中动作并把它的副本装入编辑器。
-    pub fn select(&mut self, config: &Config, id: &str) {
-        if let Some(action) = config.actions.iter().find(|a| a.id == id) {
-            self.selected = Some(id.to_owned());
-            self.form = Some(ActionForm::from_action(action.clone(), false));
-        }
     }
 
     /// 接收后台线程返回的 AI 结果；过期序号直接丢弃。
@@ -222,16 +185,10 @@ impl ManagerUi {
         }
     }
 
-    /// 某动作被删除时同步清理选中态。
+    /// 某动作被删除时同步清理编辑表单。
     pub fn on_action_removed(&mut self, id: &str) {
-        if self.selected.as_deref() == Some(id) {
-            self.selected = None;
+        if self.form.as_ref().is_some_and(|f| f.action.id == id) {
             self.form = None;
-        }
-        if let Some(form) = &self.form {
-            if form.action.id == id {
-                self.form = None;
-            }
         }
     }
 }
@@ -524,18 +481,13 @@ impl QuickerApp {
         }
 
         if let Some(page) = nav_clicked {
-            self.manager
-                .on_open(page, &self.config, None, &self.secrets);
+            self.manager.on_open(page, &self.secrets);
         }
 
         // 内容区
         let content = Rect::from_min_max(pos2(side.right(), full.top()), full.right_bottom());
         let current_page = self.manager.page;
         match current_page {
-            ManagerPage::Actions => {
-                let intent = self.manager_actions_ui(ui, content, &pal);
-                self.apply_actions_intent(intent);
-            }
             ManagerPage::AiCreate => {
                 let intent = {
                     let registry = self.registry.clone();
@@ -578,18 +530,23 @@ impl QuickerApp {
         }
     }
 
-    fn manager_actions_ui(&mut self, ui: &mut Ui, content: Rect, pal: &Palette) -> ActionsIntent {
+    /// 渲染独立的「编辑动作」窗口（右键方格 → 编辑，或 AI 草稿「在编辑器中微调」）。
+    pub(super) fn ui_editor(&mut self, ui: &mut Ui) {
+        let pal = self.palette;
+        let full = ui.max_rect();
+        ui.painter().rect_filled(full, 0.0, pal.bg);
         let registry = self.registry.clone();
-        ui.scope_builder(UiBuilder::new().max_rect(content), |ui| {
-            page_actions(ui, pal, &self.config, &registry, &mut self.manager)
-        })
-        .inner
+        let intent = ui
+            .scope_builder(UiBuilder::new().max_rect(full), |ui| {
+                page_editor(ui, &pal, &self.config, &registry, &mut self.manager)
+            })
+            .inner;
+        self.apply_editor_intent(intent);
     }
 
-    fn apply_actions_intent(&mut self, intent: ActionsIntent) {
-        if intent.goto_ai {
-            self.manager
-                .on_open(ManagerPage::AiCreate, &self.config, None, &self.secrets);
+    fn apply_editor_intent(&mut self, intent: EditorIntent) {
+        if intent.close {
+            self.hide_window();
             return;
         }
         if intent.save {
@@ -599,17 +556,11 @@ impl QuickerApp {
             self.reset_action_form();
         }
         if intent.delete {
-            if let Some(id) = self.manager.selected.clone() {
+            if let Some(id) = self.manager.form.as_ref().map(|f| f.action.id.clone()) {
                 self.delete_action(&id);
+                // 删除后回到面板（Toast 的「撤销」在面板底部可见）
+                self.show_panel_again();
             }
-        }
-        // 删除后（或首次进入无选中时）自动选中第一个动作
-        if self.manager.page == ManagerPage::Actions
-            && self.manager.form.is_none()
-            && !self.config.actions.is_empty()
-        {
-            let first = self.config.actions[0].id.clone();
-            self.manager.select(&self.config, &first);
         }
     }
 
@@ -634,7 +585,6 @@ impl QuickerApp {
                     self.config.actions.push(action.clone());
                 }
                 if self.persist() {
-                    self.manager.selected = Some(action.id.clone());
                     self.manager.form = Some(ActionForm::from_action(action.clone(), false));
                     self.set_toast(
                         ToastKind::Success,
@@ -656,8 +606,8 @@ impl QuickerApp {
             return;
         };
         if form.is_new {
-            self.manager.form = None;
-            self.manager.selected = None;
+            // 未保存的新动作（如 AI 草稿）点「还原」= 放弃草稿并关闭编辑窗口
+            self.hide_window();
         } else if let Some(action) = self
             .config
             .actions
@@ -671,8 +621,7 @@ impl QuickerApp {
 
     fn apply_ai_intent(&mut self, intent: AiIntent) {
         if intent.goto_settings {
-            self.manager
-                .on_open(ManagerPage::Settings, &self.config, None, &self.secrets);
+            self.manager.on_open(ManagerPage::Settings, &self.secrets);
             return;
         }
         if intent.generate {
@@ -686,9 +635,8 @@ impl QuickerApp {
             if intent.save {
                 self.save_ai_draft(draft);
             } else {
-                self.manager.page = ManagerPage::Actions;
-                self.manager.selected = Some(draft.action.id.clone());
-                self.manager.form = Some(ActionForm::from_action(draft.action, true));
+                // 「在编辑器中微调」：打开独立的编辑窗口（不切页面、不显示动作列表）
+                self.open_editor_form(ActionForm::from_action(draft.action, true));
             }
         }
     }
@@ -745,12 +693,9 @@ impl QuickerApp {
             action.id = crate::model::next_action_id(&self.config.actions);
         }
         let name = action.name.clone();
-        self.config.actions.push(action.clone());
+        self.config.actions.push(action);
         if self.persist() {
             self.manager.ai_state = AiState::Idle;
-            self.manager.page = ManagerPage::Actions;
-            self.manager.selected = Some(action.id.clone());
-            self.manager.form = Some(ActionForm::from_action(action, false));
             self.set_toast(
                 ToastKind::Success,
                 format!("已添加到面板：「{name}」"),
@@ -916,12 +861,7 @@ impl QuickerApp {
         self.watcher
             .set_threshold(self.config.settings.long_press_ms);
         self.apply_theme();
-        self.manager.selected = None;
         self.manager.form = None;
-        self.manager.page = ManagerPage::Actions;
-        if let Some(first) = self.config.actions.first().map(|a| a.id.clone()) {
-            self.manager.select(&self.config, &first);
-        }
         if self.persist() {
             self.set_toast(
                 ToastKind::Success,
@@ -1008,12 +948,11 @@ impl QuickerApp {
 // ===========================================================================
 
 #[derive(Debug, Default)]
-struct ActionsIntent {
-    select: Option<String>,
+struct EditorIntent {
     save: bool,
     reset: bool,
     delete: bool,
-    goto_ai: bool,
+    close: bool,
 }
 
 #[derive(Debug, Default)]
@@ -1093,21 +1032,6 @@ fn paint_page_header(
     );
 }
 
-/// 在页面标题右侧放置操作按钮（自动避开窗口关闭按钮）。
-fn header_actions<R>(ui: &mut Ui, rect: Rect, add: impl FnOnce(&mut Ui) -> R) -> R {
-    let area = Rect::from_min_size(
-        pos2(rect.left(), rect.top()),
-        vec2((rect.width() - 46.0).max(10.0), rect.height()),
-    );
-    ui.scope_builder(
-        UiBuilder::new()
-            .max_rect(area)
-            .layout(Layout::right_to_left(Align::Center)),
-        add,
-    )
-    .inner
-}
-
 /// 页面之间的通用滚动容器。
 fn page_scroll<R>(ui: &mut Ui, body: Rect, salt: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
     ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
@@ -1153,111 +1077,86 @@ fn field_label(ui: &mut Ui, pal: &Palette, label: &str, required: bool) {
 }
 
 // ===========================================================================
-// 动作库页面
+// 独立「编辑动作」窗口
 // ===========================================================================
 
-fn page_actions(
+/// 独立的「编辑动作」窗口（右键方格 → 编辑，或 AI 草稿的「在编辑器中微调」）：
+/// 标题、副标题、关闭按钮、可拖动标题区与可滚动的动作编辑表单。
+fn page_editor(
     ui: &mut Ui,
     pal: &Palette,
     config: &Config,
     registry: &PluginRegistry,
     manager: &mut ManagerUi,
-) -> ActionsIntent {
-    let mut intent = ActionsIntent::default();
+) -> EditorIntent {
+    let mut intent = EditorIntent::default();
+    let ctx = ui.ctx().clone();
     let full = ui.max_rect();
     let inner = content_inner(full);
     let header = header_rect(inner);
-    paint_page_header(
-        ui,
-        pal,
-        header,
-        "动作库",
-        "每个方格就是一个动作；空白格点「＋」可直接新建，组合动作交给 AI",
-        // 右上角「AI 新建组合」按钮（约 130）+ 关闭按钮（46）+ 间距
-        188.0,
+    let subtitle = match manager.form.as_ref() {
+        Some(form) if !form.action.name.trim().is_empty() => format!(
+            "修改「{}」的名称、图标、说明与执行步骤，保存后立即生效",
+            form.action.name.trim()
+        ),
+        _ => "修改名称、图标、说明与执行步骤，保存后立即生效".to_owned(),
+    };
+    paint_page_header(ui, pal, header, "编辑动作", &subtitle, 46.0);
+
+    // 关闭按钮（与主管理窗口同一位置与样式）
+    let close_rect = Rect::from_min_size(
+        pos2(full.right() - PAD - 30.0, full.top() + 22.0),
+        vec2(30.0, 30.0),
+    );
+    let close_resp = ui
+        .interact(
+            close_rect,
+            ui.make_persistent_id("editor_close"),
+            Sense::click(),
+        )
+        .on_hover_text("关闭编辑窗口（Esc）");
+    let ct = ctx.animate_bool_with_time(close_resp.id.with("h"), close_resp.hovered(), 0.12);
+    if close_resp.hovered() {
+        ctx.set_cursor_icon(CursorIcon::PointingHand);
+    }
+    if close_resp.clicked() {
+        intent.close = true;
+    }
+    ui.painter().rect(
+        close_rect,
+        CornerRadius::same(9),
+        pal.tint(pal.text, (ct * 24.0) as u8),
+        Stroke::NONE,
+        StrokeKind::Inside,
+    );
+    draw_icon(
+        ui.painter(),
+        close_rect.center(),
+        15.0,
+        Glyph::Close,
+        mix(pal.text_muted, pal.text, ct),
+        1.7,
     );
 
-    let goto_ai = header_actions(ui, header, |ui| {
-        widgets::button(
-            ui,
-            pal,
-            "AI 新建组合",
-            Some(Glyph::Sparkles),
-            ButtonKind::Soft,
-        )
-        .clicked()
-    });
-    if goto_ai {
-        intent.goto_ai = true;
+    // 拖动：标题区（关闭按钮左侧）
+    let drag_rect = Rect::from_min_max(
+        pos2(full.left() + 8.0, full.top() + 8.0),
+        pos2(close_rect.left() - 6.0, full.top() + HEADER_AREA - 6.0),
+    );
+    let drag_resp = ui.interact(
+        drag_rect,
+        ui.make_persistent_id("editor_drag"),
+        Sense::click_and_drag(),
+    );
+    if drag_resp.hovered() || drag_resp.dragged() {
+        ctx.set_cursor_icon(CursorIcon::Grab);
+    }
+    if drag_resp.drag_started() {
+        ctx.send_viewport_cmd(ViewportCommand::StartDrag);
     }
 
     let body = body_rect(full, inner);
-    let list_w = 232.0;
-    let list_rect = Rect::from_min_max(body.left_top(), pos2(body.left() + list_w, body.bottom()));
-    let editor_rect = Rect::from_min_max(
-        pos2(body.left() + list_w + 18.0, body.top()),
-        body.right_bottom(),
-    );
-
-    // 两栏共用同一套顶部结构（固定高度的栏标题 + 内容区），保证左右内容与空状态严格对齐
-    let pane_head_h = 20.0;
-
-    // ---------- 左侧动作列表 ----------
-    ui.scope_builder(UiBuilder::new().max_rect(list_rect), |ui| {
-        ui.spacing_mut().item_spacing = vec2(0.0, 8.0);
-        let (head, _) =
-            ui.allocate_exact_size(vec2(ui.available_width(), pane_head_h), Sense::hover());
-        ui.painter().text(
-            pos2(head.left(), head.center().y),
-            Align2::LEFT_CENTER,
-            format!("全部动作 · {}", config.actions.len()),
-            theme::font_semibold(11.5),
-            pal.text_faint,
-        );
-        ScrollArea::vertical()
-            .id_salt("actions_list")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing = vec2(0.0, 8.0);
-                if config.actions.is_empty() {
-                    ui.add_space(20.0);
-                    widgets::empty_state(
-                        ui,
-                        pal,
-                        Glyph::Sparkles,
-                        "还没有动作",
-                        "点击面板空白格的 ＋ 直接新建：打开软件、文件或文件夹；组合动作可以用 AI 生成",
-                    );
-                } else {
-                    for action in &config.actions {
-                        let selected = manager.selected.as_deref() == Some(action.id.as_str());
-                        if action_row(ui, pal, action, selected) {
-                            intent.select = Some(action.id.clone());
-                        }
-                    }
-                }
-                ui.add_space(6.0);
-            });
-    });
-
-    if let Some(id) = intent.select.take() {
-        manager.select(config, &id);
-    }
-
-    // ---------- 右侧编辑器 ----------
-    ui.scope_builder(UiBuilder::new().max_rect(editor_rect), |ui| {
-        ui.spacing_mut().item_spacing = vec2(0.0, 8.0);
-        let (head, _) =
-            ui.allocate_exact_size(vec2(ui.available_width(), pane_head_h), Sense::hover());
-        if manager.form.is_some() {
-            ui.painter().text(
-                pos2(head.left(), head.center().y),
-                Align2::LEFT_CENTER,
-                "编辑动作",
-                theme::font_semibold(11.5),
-                pal.text_faint,
-            );
-        }
+    ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
         ScrollArea::vertical()
             .id_salt("action_editor")
             .auto_shrink([false, false])
@@ -1269,8 +1168,8 @@ fn page_actions(
                         ui,
                         pal,
                         Glyph::Pencil,
-                        "选择或新建一个动作",
-                        "从左侧选择一个动作开始编辑；新建请点击面板空白格的 ＋，组合动作可以用 AI 生成",
+                        "没有正在编辑的动作",
+                        "右键点击面板方格选择「编辑」，或用 AI 生成组合动作后选择「在编辑器中微调」",
                     );
                     return;
                 };
@@ -1617,80 +1516,6 @@ fn remove_step(form: &mut ActionForm, i: usize) {
     if i < form.delay_texts.len() {
         form.delay_texts.remove(i);
     }
-}
-
-fn action_row(ui: &mut Ui, pal: &Palette, action: &Action, selected: bool) -> bool {
-    let width = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, 54.0), Sense::click());
-    let t = ui
-        .ctx()
-        .animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.12);
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-    let accent = accent_colors(action.color, pal);
-    let bg = if selected {
-        pal.accent_soft(22)
-    } else {
-        mix(pal.surface, pal.surface_hover, t * 0.85)
-    };
-    let border = if selected {
-        pal.accent_soft(110)
-    } else {
-        mix(pal.border, pal.border_strong, t)
-    };
-    let p = ui.painter();
-    let r = rect.shrink(0.5);
-    p.rect(
-        r,
-        CornerRadius::same(11),
-        bg,
-        Stroke::new(1.0, border),
-        StrokeKind::Inside,
-    );
-    let chip = Rect::from_center_size(pos2(r.left() + 12.0 + 16.0, r.center().y), vec2(32.0, 32.0));
-    p.rect(
-        chip,
-        CornerRadius::same(9),
-        accent.soft,
-        Stroke::new(1.0, pal.fade(accent.border, 0.7)),
-        StrokeKind::Inside,
-    );
-    if let Some(texture) = icons::action_bitmap(ui.ctx(), action) {
-        icons::paint_bitmap(p, chip.center(), 22.0, &texture);
-    } else {
-        draw_icon(
-            p,
-            chip.center(),
-            16.0,
-            Glyph::from_action_icon(action.icon),
-            accent.text,
-            1.7,
-        );
-    }
-    let text_x = chip.right() + 10.0;
-    let name_font = theme::font_semibold(13.0);
-    let fitted = icons::fit_text(
-        p,
-        &action.name,
-        name_font.clone(),
-        (r.right() - 10.0 - text_x).max(20.0),
-    );
-    p.text(
-        pos2(text_x, r.center().y - 9.0),
-        Align2::LEFT_CENTER,
-        fitted,
-        name_font,
-        pal.text,
-    );
-    p.text(
-        pos2(text_x, r.center().y + 9.0),
-        Align2::LEFT_CENTER,
-        format!("{} 个步骤", action.steps.len()),
-        theme::font_body(11.0),
-        pal.text_faint,
-    );
-    resp.clicked()
 }
 
 fn icon_choice(ui: &mut Ui, pal: &Palette, icon: IconId, selected: bool) -> bool {
@@ -2631,33 +2456,25 @@ mod tests {
     }
 
     #[test]
-    fn manager_on_open_selects_requested_or_first() {
-        let cfg = sample_config();
+    fn manager_on_open_switches_page_without_touching_editor_form() {
         let secrets = Secrets::default();
         let mut ui = ManagerUi::default();
-        ui.on_open(ManagerPage::Actions, &cfg, Some("a-second"), &secrets);
-        assert_eq!(ui.selected.as_deref(), Some("a-second"));
+        assert_eq!(ui.page, ManagerPage::AiCreate, "默认页为新建组合动作");
         assert_eq!(
-            ui.form.as_ref().map(|f| f.action.name.as_str()),
-            Some("第二个")
+            ManagerPage::ALL,
+            [ManagerPage::AiCreate, ManagerPage::Settings]
         );
+        assert_eq!(ManagerPage::AiCreate.label(), "新建组合动作");
+        assert_eq!(ManagerPage::Settings.label(), "设置");
 
-        ui.on_open(ManagerPage::Actions, &cfg, Some("missing"), &secrets);
-        assert_eq!(ui.selected.as_deref(), Some("a-second"), "保持有效选中");
-
-        let mut ui = ManagerUi::default();
-        ui.on_open(ManagerPage::Actions, &cfg, None, &secrets);
-        assert_eq!(ui.selected.as_deref(), Some(cfg.actions[0].id.as_str()));
-        assert_eq!(ui.form.as_ref().map(|f| f.is_new), Some(false));
-    }
-
-    #[test]
-    fn manager_on_open_empty_config_clears_form() {
-        let cfg = Config::default();
-        let mut ui = ManagerUi::default();
-        ui.on_open(ManagerPage::Actions, &cfg, None, &Secrets::default());
-        assert!(ui.selected.is_none());
-        assert!(ui.form.is_none());
+        ui.form = Some(ActionForm::from_action(
+            action_with(Step::new("wait", json!({"ms": 1}))),
+            false,
+        ));
+        ui.on_open(ManagerPage::Settings, &secrets);
+        assert_eq!(ui.page, ManagerPage::Settings);
+        assert!(ui.form.is_some(), "切换管理页面不应清空独立编辑窗口的表单");
+        assert!(ui.confirm_import.is_none());
     }
 
     #[test]
@@ -2685,26 +2502,16 @@ mod tests {
     }
 
     #[test]
-    fn manager_action_removed_clears_selection_and_form() {
+    fn manager_action_removed_clears_only_matching_form() {
         let cfg = sample_config();
-        let mut ui = ManagerUi::default();
-        ui.on_open(
-            ManagerPage::Actions,
-            &cfg,
-            Some("a-second"),
-            &Secrets::default(),
-        );
-        ui.on_action_removed("a-second");
-        assert!(ui.selected.is_none());
-        assert!(ui.form.is_none());
-        ui.on_open(
-            ManagerPage::Actions,
-            &cfg,
-            Some(&cfg.actions[0].id),
-            &Secrets::default(),
-        );
+        let mut ui = ManagerUi {
+            form: Some(ActionForm::from_action(cfg.actions[1].clone(), false)),
+            ..ManagerUi::default()
+        };
         ui.on_action_removed("other-id");
         assert!(ui.form.is_some(), "删除其他动作不应清空当前表单");
+        ui.on_action_removed("a-second");
+        assert!(ui.form.is_none());
     }
 
     #[test]
@@ -2725,8 +2532,8 @@ mod tests {
         assert_eq!(value_display(&json!(true)), "true");
     }
 
-    /// 无窗口冒烟测试：在离屏 egui 上下文里把四个页面和各种状态都真实布局 + 三角化一遍，
-    /// 任何非法尺寸、越界切片或字体缺失导致的 panic 都会在这里暴露。
+    /// 无窗口冒烟测试：在离屏 egui 上下文里把独立编辑窗口、AI 页、设置页的各种状态
+    /// 都真实布局 + 三角化一遍，任何非法尺寸、越界切片或字体缺失导致的 panic 都会在这里暴露。
     #[test]
     fn ui_smoke_all_pages_render_headless() {
         use eframe::egui::{vec2, Context, Pos2, RawInput, Rect};
@@ -2740,49 +2547,41 @@ mod tests {
         let mut config = sample_config();
         let secrets = Secrets::default();
         let mut manager = ManagerUi::default();
-        manager.on_open(ManagerPage::Actions, &config, None, &secrets);
+        manager.on_open(ManagerPage::AiCreate, &secrets);
 
         let root = std::path::PathBuf::from("C:/nonexistent/config");
-        let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 660.0));
-        let pass = |manager: &mut ManagerUi, config: &mut Config| {
+        let manager_screen = Rect::from_min_size(Pos2::ZERO, vec2(MANAGER_W, MANAGER_H));
+        let editor_screen = Rect::from_min_size(Pos2::ZERO, vec2(EDITOR_W, EDITOR_H));
+
+        // ---- 独立编辑窗口：有表单（含自定义软件图标）/ 异常分支 / 无表单空状态 ----
+        let pass_editor = |manager: &mut ManagerUi, config: &mut Config, pal: &Palette| {
             for _ in 0..2 {
                 let raw = RawInput {
-                    screen_rect: Some(screen),
+                    screen_rect: Some(editor_screen),
                     ..RawInput::default()
                 };
                 let mut output = ctx.run_ui(raw, |ui| {
-                    // 动作库：列表 + 编辑器（含未知插件与错误提示分支）
-                    let _ = page_actions(ui, &pal, config, &registry, manager);
-                    // AI 页
-                    let _ = page_ai(ui, &pal, config, &secrets, manager, &registry);
-                    // 设置页
-                    let _ = page_settings(ui, &pal, config, manager, &root, true);
+                    let _ = page_editor(ui, pal, config, &registry, manager);
                 });
                 let _ = ctx.tessellate(output.shapes, output.pixels_per_point);
                 // 离屏环境没有真实纹理上传方，丢弃纹理增量前需显式清空
                 output.textures_delta.clear();
             }
         };
+        manager.form = Some(ActionForm::from_action(config.actions[1].clone(), false));
+        pass_editor(&mut manager, &mut config, &pal);
 
-        // 基线：两个正常动作
-        pass(&mut manager, &mut config);
-
-        // 编辑器异常分支：未知插件 + 错误横幅 + 空步骤动作
         if let Some(form) = manager.form.as_mut() {
             form.error = Some("第 1 步（启动程序）：缺少必填参数「程序路径」（path）".to_owned());
             form.action.steps.push(Step::new("ghost-plugin", json!({})));
             form.delay_texts.push("0".to_owned());
         }
-        pass(&mut manager, &mut config);
+        pass_editor(&mut manager, &mut config, &pal);
 
-        // 空配置：空状态
-        let empty_cfg = Config::default();
-        let mut empty_manager = ManagerUi::default();
-        empty_manager.on_open(ManagerPage::Actions, &empty_cfg, None, &secrets);
-        let mut empty_owned = empty_cfg;
-        pass(&mut empty_manager, &mut empty_owned);
+        manager.form = None;
+        pass_editor(&mut manager, &mut config, &pal);
 
-        // AI 各状态：Loading / Failed / Ready（含延迟与失败继续徽标）
+        // AI 草稿编辑器：新动作（未保存徽标 + 组合步骤）
         let draft = ActionDraft {
             action: Action::new(
                 &[],
@@ -2800,32 +2599,44 @@ mod tests {
             ),
             explanation: "先启动程序，等待 600ms 后再打开网页".to_owned(),
         };
+        let mut draft_in_editor = draft.clone();
+        draft_in_editor.action.steps[1].continue_on_error = true;
+        manager.form = Some(ActionForm::from_action(draft_in_editor.action, true));
+        pass_editor(&mut manager, &mut config, &pal);
+
+        // ---- 管理窗口：AI 页各状态 + 设置页 ----
+        let pass_manager = |manager: &mut ManagerUi, config: &mut Config, pal: &Palette| {
+            for _ in 0..2 {
+                let raw = RawInput {
+                    screen_rect: Some(manager_screen),
+                    ..RawInput::default()
+                };
+                let mut output = ctx.run_ui(raw, |ui| {
+                    let _ = page_ai(ui, pal, config, &secrets, manager, &registry);
+                    let _ = page_settings(ui, pal, config, manager, &root, true);
+                });
+                let _ = ctx.tessellate(output.shapes, output.pixels_per_point);
+                output.textures_delta.clear();
+            }
+        };
         manager.ai_prompt = "打开记事本并打开 B 站".to_owned();
         manager.ai_state = AiState::Loading { seq: 1 };
-        pass(&mut manager, &mut config);
+        pass_manager(&mut manager, &mut config, &pal);
         manager.ai_state = AiState::Failed("DeepSeek 返回错误 401：API Key 无效".to_owned());
-        pass(&mut manager, &mut config);
-        let mut draft_mut = draft;
-        draft_mut.action.steps[1].continue_on_error = true;
-        manager.ai_state = AiState::Ready { draft: draft_mut };
-        pass(&mut manager, &mut config);
+        pass_manager(&mut manager, &mut config, &pal);
+        let mut draft_for_ai = draft;
+        draft_for_ai.action.steps[1].continue_on_error = true;
+        manager.ai_state = AiState::Ready {
+            draft: draft_for_ai,
+        };
+        pass_manager(&mut manager, &mut config, &pal);
 
         // 浅色主题同样整体走一遍
         let light = theme::palette(ThemeMode::Light);
         theme::apply_style(&ctx, ThemeMode::Light, &light);
         manager.ai_state = AiState::Idle;
-        for _ in 0..1 {
-            let raw = RawInput {
-                screen_rect: Some(screen),
-                ..RawInput::default()
-            };
-            let mut output = ctx.run_ui(raw, |ui| {
-                let _ = page_actions(ui, &light, &config, &registry, &mut manager);
-                let _ = page_ai(ui, &light, &config, &secrets, &mut manager, &registry);
-                let _ = page_settings(ui, &light, &mut config, &mut manager, &root, false);
-            });
-            let _ = ctx.tessellate(output.shapes, output.pixels_per_point);
-            output.textures_delta.clear();
-        }
+        manager.form = Some(ActionForm::from_action(config.actions[0].clone(), false));
+        pass_editor(&mut manager, &mut config, &light);
+        pass_manager(&mut manager, &mut config, &light);
     }
 }

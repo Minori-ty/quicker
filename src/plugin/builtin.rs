@@ -118,6 +118,10 @@ fn shell_command(command: &str) -> Command {
     }
 }
 
+// 说明：交给系统外壳打开路径 / 快捷方式统一用 `open::that_detached` 而不是 `open::that`——
+// 后者在 Windows 下会用 `cmd /C start` 且不设置 CREATE_NO_WINDOW，从 GUI 进程启动会闪一下黑色终端窗口；
+// `that_detached` 会隐藏启动器窗口并立即返回，不阻塞执行线程。
+
 // ---------------------------------------------------------------------------
 // launch
 // ---------------------------------------------------------------------------
@@ -189,7 +193,7 @@ impl ActionPlugin for LaunchPlugin {
                     "「{file_name}」需要通过系统外壳打开，不支持直接附加启动参数或工作目录；请改为指向 .exe"
                 )));
             }
-            open::that(program)
+            open::that_detached(program)
                 .map_err(|e| PluginError::Execution(format!("启动失败（{path}）：{e}")))?;
             log::info!("已通过系统外壳启动 {path}");
             return Ok(format!("已启动 {file_name}"));
@@ -224,7 +228,7 @@ impl ActionPlugin for LaunchPlugin {
                 // 退回系统外壳（ShellExecute）弹出 UAC 提权启动。
                 let needs_elevation = e.raw_os_error() == Some(740);
                 if needs_elevation && args.is_empty() && work_dir.is_empty() {
-                    open::that(program).map_err(|shell_err| {
+                    open::that_detached(program).map_err(|shell_err| {
                         PluginError::Execution(format!("启动失败（{path}）：{shell_err}"))
                     })?;
                     log::info!("已通过系统外壳提权启动 {path}");
@@ -270,7 +274,7 @@ impl ActionPlugin for OpenPlugin {
     fn execute(&self, params: &Value, _ctx: &ExecContext<'_>) -> Result<String, PluginError> {
         let target = param_str(params, "target");
         if let Some(url) = normalize_url(&target) {
-            open::that(&url)
+            open::that_detached(&url)
                 .map_err(|e| PluginError::Execution(format!("打开网址失败（{url}）：{e}")))?;
             return Ok(format!("已打开 {url}"));
         }
@@ -278,7 +282,7 @@ impl ActionPlugin for OpenPlugin {
         if !path.exists() {
             return Err(PluginError::Execution(format!("路径不存在：{target}")));
         }
-        open::that(path)
+        open::that_detached(path)
             .map_err(|e| PluginError::Execution(format!("打开路径失败（{target}）：{e}")))?;
         Ok(format!("已打开 {target}"))
     }

@@ -426,7 +426,7 @@ impl QuickerApp {
                 ui.make_persistent_id("panel_manage_btn"),
                 Sense::click(),
             )
-            .on_hover_text("打开管理窗口：动作库 / 新建组合动作 / 设置");
+            .on_hover_text("打开管理窗口：新建组合动作 / 设置");
         let mt = ctx.animate_bool_with_time(manage_resp.id.with("h"), manage_resp.hovered(), 0.12);
         if manage_resp.hovered() {
             ctx.set_cursor_icon(CursorIcon::PointingHand);
@@ -571,7 +571,7 @@ impl QuickerApp {
 
         // ---------- 交互结果 ----------
         if manage_resp.clicked() {
-            self.open_manager(ManagerPage::Actions, None);
+            self.open_manager(ManagerPage::AiCreate);
         }
         if let Some(id) = clicked_action {
             self.trigger_action(&id);
@@ -675,7 +675,8 @@ impl QuickerApp {
             self.trigger_action(&menu.action_id);
         } else if edit {
             self.panel.menu = None;
-            self.open_manager(ManagerPage::Actions, Some(menu.action_id));
+            // 右键「编辑」：打开独立的「编辑动作」窗口，只编辑这一个动作
+            self.open_action_editor(&menu.action_id);
         } else if duplicate {
             self.panel.menu = None;
             self.duplicate_action(&menu.action_id);
@@ -780,7 +781,7 @@ impl QuickerApp {
             self.pick_and_create_simple(SimpleActionKind::OpenFolder);
         } else if ai {
             self.panel.create_menu = None;
-            self.open_manager(ManagerPage::AiCreate, None);
+            self.open_manager(ManagerPage::AiCreate);
         } else if clicked_outside {
             self.panel.create_menu = None;
         }
