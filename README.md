@@ -59,6 +59,7 @@ cargo run -- --autostart on|off|status   # 开启 / 关闭 / 查看开机自启�
 cargo run --example ai_generate -- "打开记事本并打开 B 站"   # 命令行试一下 DeepSeek 生成
 cargo run --example ai_generate -- --modify "把延迟改成 800 毫秒"   # 命令行试一下 AI 修改动作
 cargo test                               # 全部测试
+git tag v0.1.0 && git push origin v0.1.0 # 推送 v 开头的 tag 会触发 GitHub Actions：自动编译并上传 exe 到同名 Release
 ```
 
 > 调试构建保留控制台窗口便于看日志；`release` 构建使用 `windows_subsystem = "windows"`，无控制台。
