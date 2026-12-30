@@ -267,6 +267,14 @@ pub fn build_action_from_form(
     Ok(action)
 }
 
+/// 插件下拉列表的最大高度：按插件数量自适应，保证「框选截图 / 上传文件」等排在后面的内置插件
+/// 也能直接看到（egui 默认 `combo_height` 只有 200，9 个内置插件会超出高度被折叠进滚动区，
+/// 滚动条又是悬浮隐藏的，看起来就像选项缺失）；插件更多时在该高度内滚动。
+fn plugin_combo_height(registry: &PluginRegistry) -> f32 {
+    let rows = registry.all().len() as f32;
+    (rows * 34.0 + 16.0).clamp(200.0, 460.0)
+}
+
 fn set_param_string(params: &mut Value, key: &str, value: &str) {
     if !params.is_object() {
         *params = serde_json::json!({});
@@ -1390,6 +1398,7 @@ fn page_editor(
                                     .color(pal.accent_text),
                             )
                             .width(132.0)
+                            .height(plugin_combo_height(registry))
                             .show_ui(ui, |ui| {
                                 for plugin in registry.all() {
                                     if ui
@@ -1420,7 +1429,7 @@ fn page_editor(
                         ui,
                         pal,
                         BannerKind::Info,
-                        "这个动作还没有步骤：点击右上角「＋ 添加步骤」，从内置插件（启动程序 / 打开路径 / 执行命令 / 等待 / HTTP 请求）或外部插件里选择。",
+                        "这个动作还没有步骤：点击右上角「＋ 添加步骤」，从内置插件（启动程序 / 打开路径 / 执行命令 / 读取剪贴板 / 读取选中文本 / 等待 / HTTP 请求 / 框选截图 / 上传文件）或外部插件里选择。",
                     );
                 }
 
@@ -1458,6 +1467,7 @@ fn page_editor(
                                         .color(if known.is_some() { pal.text } else { pal.danger_text }),
                                 )
                                 .width(150.0)
+                                .height(plugin_combo_height(registry))
                                 .show_ui(ui, |ui| {
                                     for plugin in registry.all() {
                                         let sel = plugin.id() == step.plugin;
@@ -2522,7 +2532,11 @@ fn page_settings(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
+    use crate::error::PluginError;
+    use crate::plugin::{ActionPlugin, ExecContext};
     use serde_json::json;
 
     fn registry() -> PluginRegistry {
@@ -2531,6 +2545,45 @@ mod tests {
 
     fn action_with(step: Step) -> Action {
         Action::new(&[], "测试动作", IconId::Bolt, Accent::Green, vec![step])
+    }
+
+    #[test]
+    fn plugin_combo_height_fits_all_builtin_plugins() {
+        let reg = registry();
+        assert!(reg.contains("screenshot"));
+        assert!(reg.contains("upload"));
+        let rows = reg.all().len();
+        // 编辑器插件下拉框高度必须容纳全部内置插件（默认 200 会截断到前 6 个左右）
+        let h = plugin_combo_height(&reg);
+        assert!(h >= rows as f32 * 34.0, "高度 {h} 应容纳 {rows} 个插件");
+        assert!(h <= 460.0, "不要超出编辑窗口高度：{h}");
+        // 外部插件再多也封顶 460（内部滚动）
+        let mut reg2 = reg.clone();
+        for i in 0..30 {
+            let id = format!("ext-{i}");
+            reg2.register(Arc::new(TestPlugin(id)));
+        }
+        assert!((plugin_combo_height(&reg2) - 460.0).abs() < f32::EPSILON);
+    }
+
+    /// 测试用外部插件：只有 id / 名称，无参数。
+    struct TestPlugin(String);
+    impl ActionPlugin for TestPlugin {
+        fn id(&self) -> &str {
+            &self.0
+        }
+        fn name(&self) -> &str {
+            "测试插件"
+        }
+        fn description(&self) -> &str {
+            "测试"
+        }
+        fn params(&self) -> Vec<ParamSpec> {
+            Vec::new()
+        }
+        fn execute(&self, _params: &Value, _ctx: &ExecContext<'_>) -> Result<String, PluginError> {
+            Ok(String::new())
+        }
     }
 
     #[test]
