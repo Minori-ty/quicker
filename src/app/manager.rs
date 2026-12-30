@@ -170,15 +170,21 @@ impl Default for ManagerUi {
 impl ManagerUi {
     /// 打开管理窗口时的状态初始化。
     ///
-    /// 每次重新打开都把 AI 页恢复成「输入」状态：上次生成的草稿 / 错误卡片不再保留
-    /// （提示词文本保留在输入框里，方便直接再改再生成）；关闭期间到达的旧结果会因序号不匹配被丢弃。
+    /// 每次重新打开都把 AI 页恢复成全新的「输入」状态：上次生成的草稿 / 错误卡片不再保留，
+    /// **输入框内容也清空**；关闭期间到达的旧结果会因序号不匹配被丢弃。
     pub fn on_open(&mut self, page: ManagerPage, secrets: &Secrets) {
-        self.page = page;
+        self.switch_page(page, secrets);
         self.ai_state = AiState::Idle;
+        self.ai_prompt.clear();
+    }
+
+    /// 在管理窗口内部切换页面（刷新密钥草稿、开机自启动状态等，不改动 AI 输入与结果状态）。
+    pub fn switch_page(&mut self, page: ManagerPage, secrets: &Secrets) {
+        self.page = page;
         self.confirm_import = None;
         self.key_draft = secrets.deepseek_api_key.clone();
         self.show_key = false;
-        // 开机自启动状态直接从当前用户注册表读取（每次打开管理窗口刷新一次）
+        // 开机自启动状态直接从当前用户注册表读取（每次切换页面刷新一次）
         self.autostart =
             crate::autostart::current_exe().is_ok_and(|exe| crate::autostart::is_enabled(&exe));
     }
@@ -482,7 +488,8 @@ impl QuickerApp {
         }
 
         if let Some(page) = nav_clicked {
-            self.manager.on_open(page, &self.secrets);
+            // 窗口内切页只刷新设置状态，不清空 AI 输入（清空只发生在重新打开管理面板时）
+            self.manager.switch_page(page, &self.secrets);
         }
 
         // 内容区
@@ -671,7 +678,9 @@ impl QuickerApp {
             return;
         }
         if intent.goto_settings {
-            self.manager.on_open(ManagerPage::Settings, &self.secrets);
+            // 窗口内切到设置页：保留 AI 输入内容与状态，方便填完 Key 回来继续生成
+            self.manager
+                .switch_page(ManagerPage::Settings, &self.secrets);
             return;
         }
         if intent.generate {
@@ -2645,7 +2654,18 @@ mod tests {
             matches!(ui.ai_state, AiState::Idle),
             "重新打开管理面板应回到 AI 输入状态"
         );
-        assert_eq!(ui.ai_prompt, "打开记事本", "提示词文本保留在输入框");
+        assert!(
+            ui.ai_prompt.is_empty(),
+            "重新打开管理面板应清空 AI 输入框内容：{:?}",
+            ui.ai_prompt
+        );
+
+        // 窗口内切到设置页（去填 Key）不清空输入；关闭后重新打开才清空
+        ui.ai_prompt = "打开记事本".to_owned();
+        ui.switch_page(ManagerPage::Settings, &secrets);
+        assert_eq!(ui.ai_prompt, "打开记事本", "窗口内切页保留输入内容");
+        ui.on_open(ManagerPage::AiCreate, &secrets);
+        assert!(ui.ai_prompt.is_empty(), "重新打开后输入框清空");
 
         // 关闭期间旧请求的结果：重新打开后不再是 Loading，迟到的结果按序号丢弃
         ui.ai_state = AiState::Loading { seq: 9 };
