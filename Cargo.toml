@@ -15,8 +15,8 @@ name = "quicker-panel"
 path = "src/main.rs"
 
 [dependencies]
-# GUI：eframe/egui（glow 后端）；只保留 default_fonts，关掉 wgpu 等重依赖
-eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts"] }
+# GUI：eframe/egui（glow 后端）；只保留 default_fonts + clipboard（系统剪贴板，Ctrl+V 粘贴必需），关掉 wgpu 等重依赖
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
 # 配置 / 协议 JSON 序列化
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

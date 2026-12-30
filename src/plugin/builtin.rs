@@ -124,20 +124,18 @@ fn shell_command(command: &str) -> Command {
 
 /// Windows 下可直接用 `CreateProcess` 启动的可执行扩展名；其余（`.lnk` 快捷方式、`.msc` 等）
 /// 必须交给系统外壳（`ShellExecute`）解析，不能用 `Command::new` 直接执行。
+#[cfg(windows)]
 fn is_direct_executable(path: &Path) -> bool {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase);
-    #[cfg(windows)]
-    {
-        matches!(ext.as_deref(), Some("exe" | "bat" | "cmd" | "com"))
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = ext;
-        true
-    }
+    matches!(ext.as_deref(), Some("exe" | "bat" | "cmd" | "com"))
+}
+
+#[cfg(not(windows))]
+fn is_direct_executable(_path: &Path) -> bool {
+    true
 }
 
 /// 启动程序：`path` 必填，`args` 与 `working_dir` 可选；不等待进程退出。

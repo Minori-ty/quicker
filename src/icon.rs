@@ -9,13 +9,13 @@
 //! 使用软件图标」或启动时一次性补全图标时发生，结果随配置持久化，之后不再重复提取。
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
 use crate::error::IconError;
 use crate::model::{Action, IconImage};
+use crate::ps::{run_script, PsError};
 
 /// 提取图标的超时时间。
 pub const EXTRACT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -55,13 +55,6 @@ try {
     $icon.Dispose()
 }
 "#;
-
-/// 把 PowerShell 脚本编码为 `-EncodedCommand` 需要的 base64(UTF-16LE) 文本。
-fn encode_ps_command(script: &str) -> String {
-    use base64::Engine as _;
-    let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    base64::engine::general_purpose::STANDARD.encode(utf16)
-}
 
 /// 解析十六进制文本为字节；长度为奇数或含非法字符时返回 `None`。
 fn decode_hex(text: &str) -> Option<Vec<u8>> {
@@ -164,62 +157,27 @@ pub fn extract_file_icon(path: &Path) -> Result<IconImage, IconError> {
 
 #[cfg(windows)]
 fn extract_on_windows(path: &Path) -> Result<IconImage, IconError> {
-    use std::io::Read as _;
-
     let started = Instant::now();
-    let mut child = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-EncodedCommand",
-            &encode_ps_command(PS_SCRIPT),
-        ])
-        .env("QUICKER_ICON_SOURCE", path.as_os_str())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(IconError::Spawn)?;
-
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) => {
-                if started.elapsed() > EXTRACT_TIMEOUT {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(IconError::Timeout);
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(IconError::Spawn(e));
-            }
-        }
-    }
-
-    let mut stdout = String::new();
-    if let Some(mut pipe) = child.stdout.take() {
-        let _ = pipe.read_to_string(&mut stdout);
-    }
-    let mut stderr = String::new();
-    if let Some(mut pipe) = child.stderr.take() {
-        let _ = pipe.read_to_string(&mut stderr);
-    }
-    let status = child.wait().map_err(IconError::Spawn)?;
-    if !status.success() {
-        let reason = stderr
+    let output = run_script(
+        PS_SCRIPT,
+        &[("QUICKER_ICON_SOURCE", path.as_os_str())],
+        EXTRACT_TIMEOUT,
+    )
+    .map_err(|e| match e {
+        PsError::Unsupported => IconError::Unsupported,
+        PsError::Spawn(io_err) => IconError::Spawn(io_err),
+        PsError::Timeout => IconError::Timeout,
+    })?;
+    if !output.success {
+        let reason = output
+            .stderr
             .lines()
             .map(str::trim)
             .find(|l| !l.is_empty())
-            .map_or_else(|| format!("退出码 {:?}", status.code()), str::to_owned);
+            .map_or_else(|| format!("退出码 {:?}", output.exit_code), str::to_owned);
         return Err(IconError::BadData(format!("提取进程失败：{reason}")));
     }
-    let image = parse_ps_output(&stdout)?;
+    let image = parse_ps_output(&output.stdout)?;
     log::debug!(
         "已提取程序图标 {}×{}（{} ms）：{}",
         image.width,
@@ -336,16 +294,6 @@ mod tests {
             parse_ps_output("2 2 8\n00000000").is_err(),
             "小于最小边长应拒绝"
         );
-    }
-
-    #[test]
-    fn encoded_command_is_non_empty_base64_of_utf16() {
-        let encoded = encode_ps_command("abc");
-        use base64::Engine as _;
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(encoded)
-            .expect("合法 base64");
-        assert_eq!(bytes, vec![b'a', 0, b'b', 0, b'c', 0]);
     }
 
     #[test]

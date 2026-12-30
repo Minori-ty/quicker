@@ -121,6 +121,26 @@ pub enum IconError {
     BadData(String),
 }
 
+/// 扫描已安装软件时的错误。
+#[derive(Debug, Error)]
+pub enum InstalledError {
+    /// 当前系统不支持扫描已安装软件（仅 Windows 实现）。
+    #[error("当前系统不支持扫描已安装软件")]
+    Unsupported,
+
+    /// 无法启动扫描进程。
+    #[error("无法启动软件扫描进程：{0}")]
+    Spawn(#[source] std::io::Error),
+
+    /// 扫描超时。
+    #[error("扫描已安装软件超时")]
+    Timeout,
+
+    /// 扫描输出格式异常。
+    #[error("已安装软件列表格式异常：{0}")]
+    BadData(String),
+}
+
 /// 读写开机自启动项时的错误。
 #[derive(Debug, Error)]
 pub enum AutostartError {

@@ -83,6 +83,13 @@ pub enum AppEvent {
         /// 提取结果。
         result: Result<crate::model::IconImage, crate::error::IconError>,
     },
+    /// 已安装软件扫描结束（「打开软件」选择列表）。
+    AppsLoaded {
+        /// 扫描请求序号（用于丢弃过期结果）。
+        seq: u64,
+        /// 扫描结果。
+        result: Result<Vec<crate::installed::InstalledApp>, crate::error::InstalledError>,
+    },
 }
 
 /// 窗口当前所处的界面态。
@@ -159,6 +166,10 @@ pub struct QuickerApp {
     last_deleted: Option<(usize, Action)>,
     first_frame: bool,
     exec_in_flight: usize,
+    /// 已安装软件扫描请求序号（面板「选择已安装的软件」浮层用）。
+    pub(super) app_scan_seq: u64,
+    /// 已安装软件扫描结果缓存（同一次运行内再次打开列表无需重新扫描）。
+    pub(super) installed_apps: Option<Vec<crate::installed::InstalledApp>>,
 }
 
 impl QuickerApp {
@@ -241,6 +252,8 @@ impl QuickerApp {
             last_deleted: None,
             first_frame: true,
             exec_in_flight: 0,
+            app_scan_seq: 0,
+            installed_apps: None,
         };
         if let Some(notice) = load.notice {
             app.toast = Some(Toast {
@@ -389,6 +402,7 @@ impl QuickerApp {
         self.mode = Mode::Hidden;
         self.panel.menu = None;
         self.panel.create_menu = None;
+        self.panel.app_picker = None;
         self.last_panel_rect = None;
         self.watcher.set_suppressed(false);
         self.watcher.set_outside_close(None);
@@ -580,6 +594,19 @@ impl QuickerApp {
                 }
                 Err(e) => log::warn!("提取程序图标失败：{e}"),
             },
+            AppEvent::AppsLoaded { seq, result } => {
+                if let Ok(apps) = &result {
+                    self.installed_apps = Some(apps.clone());
+                }
+                if let Some(picker) = self.panel.app_picker.as_mut() {
+                    if picker.seq == seq {
+                        picker.state = match result {
+                            Ok(apps) => panel::AppScanState::Ready(apps),
+                            Err(e) => panel::AppScanState::Failed(e.to_string()),
+                        };
+                    }
+                }
+            }
             AppEvent::ExecDone { report } => {
                 self.exec_in_flight = self.exec_in_flight.saturating_sub(1);
                 if report.ok {
@@ -627,8 +654,11 @@ impl eframe::App for QuickerApp {
         if esc {
             match self.mode {
                 Mode::Panel => {
-                    // 有弹窗（右键菜单 / 新建菜单）时先关弹窗，再按一次 Esc 才隐藏面板
-                    if self.panel.create_menu.take().is_none() && self.panel.menu.take().is_none() {
+                    // 有浮层时先关浮层（选择已安装软件 → 右键 / 新建菜单），再按一次 Esc 才隐藏面板
+                    if self.panel.app_picker.take().is_none()
+                        && self.panel.create_menu.take().is_none()
+                        && self.panel.menu.take().is_none()
+                    {
                         self.hide_window();
                         return;
                     }

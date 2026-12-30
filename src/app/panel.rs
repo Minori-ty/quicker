@@ -8,12 +8,13 @@
 //! - 空白方格：悬停浮现「＋」，点击弹出新建菜单（打开软件 / 文件 / 文件夹直接创建，组合动作走 AI 或手动编辑器）；
 //! - 标题区与底部提示区可按住拖动整个面板（`ViewportCommand::StartDrag` 交给系统移动窗口）。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    pos2, vec2, Align2, Area, CornerRadius, CursorIcon, Frame, Id, Margin, Order, Painter, Pos2,
-    Rect, Sense, Shadow, Stroke, StrokeKind, Ui, ViewportCommand,
+    pos2, vec2, Align, Align2, Area, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, Order,
+    Painter, Pos2, Rect, RichText, ScrollArea, Sense, Shadow, Stroke, StrokeKind, Ui, UiBuilder,
+    ViewportCommand,
 };
 use serde_json::json;
 
@@ -21,6 +22,7 @@ use super::icons::{self, draw_icon, Glyph};
 use super::theme::{self, accent_colors, mix, AccentSet, Palette};
 use super::widgets;
 use super::{ManagerPage, QuickerApp};
+use crate::installed::InstalledApp;
 use crate::model::{
     next_action_id, Accent, Action, IconId, Step, GRID_COLS, GRID_ROWS, MAX_ACTIONS,
 };
@@ -71,6 +73,44 @@ pub struct CreateMenu {
     pub just_opened: bool,
 }
 
+/// 「选择已安装的软件」浮层的扫描状态。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum AppScanState {
+    /// 正在后台扫描本机已安装的软件。
+    #[default]
+    Loading,
+    /// 扫描完成（已按名称排序）。
+    Ready(Vec<InstalledApp>),
+    /// 扫描失败（附中文原因）。
+    Failed(String),
+}
+
+/// 面板内的「选择已安装的软件」浮层状态。
+#[derive(Debug, Default)]
+pub struct AppPicker {
+    /// 搜索关键字。
+    pub query: String,
+    /// 后台扫描状态。
+    pub state: AppScanState,
+    /// 本次扫描请求的序号（用于丢弃过期结果）。
+    pub seq: u64,
+}
+
+/// 按关键字过滤已安装软件（匹配名称、exe 文件名或完整路径，忽略大小写与首尾空白）。
+#[must_use]
+pub fn filter_apps<'a>(apps: &'a [InstalledApp], query: &str) -> Vec<&'a InstalledApp> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return apps.iter().collect();
+    }
+    apps.iter()
+        .filter(|app| {
+            app.name.to_lowercase().contains(&q)
+                || app.path.to_string_lossy().to_lowercase().contains(&q)
+        })
+        .collect()
+}
+
 /// 面板的瞬时 UI 状态。
 #[derive(Debug, Default)]
 pub struct PanelUi {
@@ -78,6 +118,8 @@ pub struct PanelUi {
     pub menu: Option<TileMenu>,
     /// 当前打开的新建菜单（点击空白格「＋」触发）。
     pub create_menu: Option<CreateMenu>,
+    /// 「打开软件」时先选择已安装软件的浮层。
+    pub app_picker: Option<AppPicker>,
 }
 
 impl PanelUi {
@@ -85,6 +127,7 @@ impl PanelUi {
     pub fn reset_for_open(&mut self) {
         self.menu = None;
         self.create_menu = None;
+        self.app_picker = None;
     }
 }
 
@@ -332,6 +375,12 @@ impl QuickerApp {
         // 面板铺满整个窗口：窗口尺寸 = 面板尺寸，不留透明边距；
         // 圆角、1px 边框与投影交给系统窗口框架（Win11 DWM）。
         painter.rect_filled(panel, 0.0, pal.surface);
+
+        // 「选择已安装的软件」浮层铺满整个面板（此时不渲染方格网格与底部提示）
+        if self.panel.app_picker.is_some() {
+            self.ui_app_picker(ui, &pal, panel);
+            return;
+        }
 
         // ---------- 标题区 ----------
         let header_top = panel.top() + 12.0;
@@ -721,7 +770,8 @@ impl QuickerApp {
 
         if launch {
             self.panel.create_menu = None;
-            self.pick_and_create_simple(SimpleActionKind::Launch);
+            // 打开软件：先列已安装的软件，找不到再「从其他位置选择程序…」
+            self.open_app_picker();
         } else if open_file {
             self.panel.create_menu = None;
             self.pick_and_create_simple(SimpleActionKind::OpenFile);
@@ -733,6 +783,279 @@ impl QuickerApp {
             self.open_manager(ManagerPage::AiCreate, None);
         } else if clicked_outside {
             self.panel.create_menu = None;
+        }
+    }
+
+    /// 打开「选择已安装的软件」浮层并在后台扫描已安装的软件（同一次运行内复用扫描缓存）。
+    pub(super) fn open_app_picker(&mut self) {
+        self.panel.menu = None;
+        self.panel.create_menu = None;
+        if let Some(apps) = self.installed_apps.clone() {
+            self.panel.app_picker = Some(AppPicker {
+                query: String::new(),
+                state: AppScanState::Ready(apps),
+                seq: self.app_scan_seq,
+            });
+        } else {
+            self.panel.app_picker = Some(AppPicker::default());
+            self.start_app_scan();
+        }
+    }
+
+    /// （重新）启动已安装软件扫描线程；结果经 `AppEvent::AppsLoaded` 回到 UI 线程。
+    fn start_app_scan(&mut self) {
+        self.app_scan_seq = self.app_scan_seq.wrapping_add(1);
+        let seq = self.app_scan_seq;
+        if let Some(picker) = self.panel.app_picker.as_mut() {
+            picker.state = AppScanState::Loading;
+            picker.seq = seq;
+        }
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("quicker-apps".to_owned())
+            .spawn(move || {
+                let result = crate::installed::list_installed_apps();
+                if tx
+                    .send(super::AppEvent::AppsLoaded { seq, result })
+                    .is_err()
+                {
+                    log::debug!("事件通道已关闭，已安装软件列表丢弃");
+                }
+                ctx.request_repaint();
+            });
+        if let Err(e) = spawned {
+            log::warn!("无法启动已安装软件扫描线程：{e}");
+            if let Some(picker) = self.panel.app_picker.as_mut() {
+                if picker.seq == seq {
+                    picker.state = AppScanState::Failed(format!("无法启动扫描线程：{e}"));
+                }
+            }
+        }
+    }
+
+    /// 渲染「选择已安装的软件」浮层：标题、搜索框、可滚动软件列表、底部「从其他位置选择程序…」。
+    fn ui_app_picker(&mut self, ui: &mut Ui, pal: &Palette, panel: Rect) {
+        let ctx = ui.ctx().clone();
+        let painter = ui.painter().clone();
+        let pad = PANEL_PAD;
+
+        // ---------- 标题区 ----------
+        let header_top = panel.top() + 12.0;
+        let logo =
+            Rect::from_min_size(pos2(panel.left() + pad, header_top + 2.0), vec2(30.0, 30.0));
+        painter.rect(
+            logo,
+            CornerRadius::same(9),
+            pal.surface_raised,
+            Stroke::new(1.0, pal.border),
+            StrokeKind::Inside,
+        );
+        draw_icon(
+            &painter,
+            logo.center(),
+            16.0,
+            Glyph::Box,
+            pal.accent_text,
+            1.8,
+        );
+        let title_font = theme::font_semibold(15.0);
+        let title_galley =
+            painter.layout_no_wrap("选择已安装的软件".to_owned(), title_font, pal.text);
+        let title_x = logo.right() + 10.0;
+        painter.galley(
+            pos2(title_x, logo.center().y - title_galley.size().y / 2.0),
+            title_galley,
+            pal.text,
+        );
+
+        // 「取消」按钮
+        let cancel_rect = Rect::from_min_size(
+            pos2(panel.right() - pad - 56.0, header_top + 2.0),
+            vec2(56.0, 30.0),
+        );
+        let cancel_resp = ui
+            .interact(
+                cancel_rect,
+                ui.make_persistent_id("app_picker_cancel"),
+                Sense::click(),
+            )
+            .on_hover_text("返回（Esc）");
+        let ct = ctx.animate_bool_with_time(cancel_resp.id.with("h"), cancel_resp.hovered(), 0.12);
+        if cancel_resp.hovered() {
+            ctx.set_cursor_icon(CursorIcon::PointingHand);
+        }
+        let cancel = cancel_resp.clicked();
+        painter.rect(
+            cancel_rect,
+            CornerRadius::same(9),
+            pal.tint(pal.text, (ct * 22.0) as u8),
+            Stroke::NONE,
+            StrokeKind::Inside,
+        );
+        painter.text(
+            cancel_rect.center(),
+            Align2::CENTER_CENTER,
+            "取消",
+            theme::font_body(12.5),
+            mix(pal.text_muted, pal.text, ct),
+        );
+
+        // 标题区可拖动（取消按钮左侧）
+        let drag_rect = Rect::from_min_max(
+            pos2(panel.left() + 6.0, panel.top() + 6.0),
+            pos2(cancel_rect.left() - 4.0, panel.top() + PANEL_HEADER_H - 2.0),
+        );
+        let drag_resp = ui.interact(
+            drag_rect,
+            ui.make_persistent_id("app_picker_drag"),
+            Sense::click_and_drag(),
+        );
+        if drag_resp.hovered() || drag_resp.dragged() {
+            ctx.set_cursor_icon(CursorIcon::Grab);
+        }
+        if drag_resp.drag_started() {
+            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+        }
+
+        let inner_left = panel.left() + pad;
+        let inner_w = panel.width() - pad * 2.0;
+        let search_top = panel.top() + PANEL_HEADER_H;
+        let footer_h = 46.0;
+        let list_rect = Rect::from_min_max(
+            pos2(inner_left, search_top + 40.0),
+            pos2(inner_left + inner_w, panel.bottom() - footer_h),
+        );
+        let footer_rect = Rect::from_min_max(
+            pos2(inner_left, panel.bottom() - footer_h + 6.0),
+            pos2(inner_left + inner_w, panel.bottom() - 8.0),
+        );
+
+        let mut chosen: Option<InstalledApp> = None;
+        let mut choose_custom = false;
+        let mut retry = false;
+
+        {
+            let Some(picker) = self.panel.app_picker.as_mut() else {
+                return;
+            };
+
+            // 搜索框
+            let search_rect =
+                Rect::from_min_size(pos2(inner_left, search_top), vec2(inner_w, 34.0));
+            ui.scope_builder(UiBuilder::new().max_rect(search_rect), |ui| {
+                widgets::text_input(
+                    ui,
+                    pal,
+                    Id::unique("app_picker_search"),
+                    &mut picker.query,
+                    "搜索软件名称或路径…",
+                    (inner_w - 26.0).max(80.0),
+                );
+            });
+
+            // 软件列表
+            ui.scope_builder(UiBuilder::new().max_rect(list_rect), |ui| {
+                match &picker.state {
+                    AppScanState::Loading => {
+                        let center_box =
+                            Rect::from_center_size(list_rect.center(), vec2(250.0, 90.0));
+                        ui.scope_builder(UiBuilder::new().max_rect(center_box), |ui| {
+                            ui.vertical_centered(|ui| {
+                                ui.add_space(14.0);
+                                widgets::spinner(ui, pal, 28.0);
+                                ui.add_space(8.0);
+                                ui.label(
+                                    RichText::new("正在扫描已安装的软件…")
+                                        .font(theme::font_body(12.0))
+                                        .color(pal.text_muted),
+                                );
+                            });
+                        });
+                    }
+                    AppScanState::Failed(message) => {
+                        ui.add_space(18.0);
+                        widgets::banner(ui, pal, widgets::BannerKind::Error, message);
+                        ui.add_space(10.0);
+                        if widgets::button(
+                            ui,
+                            pal,
+                            "重试",
+                            Some(Glyph::Refresh),
+                            widgets::ButtonKind::Secondary,
+                        )
+                        .clicked()
+                        {
+                            retry = true;
+                        }
+                    }
+                    AppScanState::Ready(apps) => {
+                        let filtered = filter_apps(apps, &picker.query);
+                        if filtered.is_empty() {
+                            ui.add_space(44.0);
+                            widgets::empty_state(
+                                ui,
+                                pal,
+                                Glyph::Box,
+                                "没有找到匹配的软件",
+                                "换个关键字，或点击下方「从其他位置选择程序…」手动指定可执行文件",
+                            );
+                        } else {
+                            ScrollArea::vertical()
+                                .id_salt("app_picker_list")
+                                .auto_shrink([false, false])
+                                .show_rows(ui, 36.0, filtered.len(), |ui, range| {
+                                    for i in range {
+                                        if let Some(app) = filtered.get(i) {
+                                            if app_picker_row(ui, pal, app) {
+                                                chosen = Some((*app).clone());
+                                            }
+                                        }
+                                    }
+                                });
+                        }
+                    }
+                }
+            });
+
+            // 底部：自定义位置 + 数量
+            ui.scope_builder(UiBuilder::new().max_rect(footer_rect), |ui| {
+                ui.horizontal(|ui| {
+                    if widgets::button(
+                        ui,
+                        pal,
+                        "从其他位置选择程序…",
+                        Some(Glyph::Folder),
+                        widgets::ButtonKind::Secondary,
+                    )
+                    .clicked()
+                    {
+                        choose_custom = true;
+                    }
+                    if let AppScanState::Ready(apps) = &picker.state {
+                        let count = filter_apps(apps, &picker.query).len();
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("{count} 个软件"))
+                                    .font(theme::font_body(11.0))
+                                    .color(pal.text_faint),
+                            );
+                        });
+                    }
+                });
+            });
+        }
+
+        if let Some(app) = chosen {
+            self.panel.app_picker = None;
+            self.add_installed_app(&app);
+        } else if choose_custom {
+            self.panel.app_picker = None;
+            self.pick_and_create_simple(SimpleActionKind::Launch);
+        } else if retry {
+            self.start_app_scan();
+        } else if cancel {
+            self.panel.app_picker = None;
         }
     }
 
@@ -764,6 +1087,25 @@ impl QuickerApp {
 
     /// 把简单动作追加到面板并落盘。
     pub(super) fn add_simple_action(&mut self, kind: SimpleActionKind, path: &Path) {
+        let action = build_simple_action(kind, path, &self.config.actions);
+        self.commit_new_action(action);
+    }
+
+    /// 从「已安装的软件」列表添加打开软件动作：名称用软件显示名而不是 exe 文件名。
+    fn add_installed_app(&mut self, app: &InstalledApp) {
+        let mut action =
+            build_simple_action(SimpleActionKind::Launch, &app.path, &self.config.actions);
+        action.name = short_name(&app.name, 12);
+        action.description = truncate_chars(&format!("启动 {}", app.name), 48);
+        if let Err(e) = action.validate() {
+            self.set_toast(super::ToastKind::Error, e.to_string(), None);
+            return;
+        }
+        self.commit_new_action(action);
+    }
+
+    /// 追加新动作并落盘；若是「打开软件」单步动作则后台提取软件图标，完成后回填。
+    fn commit_new_action(&mut self, action: Action) {
         if self.config.actions.len() >= MAX_ACTIONS {
             self.set_toast(
                 super::ToastKind::Error,
@@ -772,33 +1114,14 @@ impl QuickerApp {
             );
             return;
         }
-        let action = build_simple_action(kind, path, &self.config.actions);
-        // 「打开软件」在后台提取目标程序自带的图标（PowerShell 冷启动约 1 秒，不能卡住 UI）；
-        // 提取成功后经 AppEvent::IconExtracted 回填并落盘，失败则保留内置矢量图标。
-        if kind == SimpleActionKind::Launch {
-            let action_id = action.id.clone();
-            let target = path.to_path_buf();
-            let tx = self.tx.clone();
-            let ctx = self.ctx.clone();
-            let spawned = std::thread::Builder::new()
-                .name("quicker-icon".to_owned())
-                .spawn(move || {
-                    let result = crate::icon::extract_file_icon(&target);
-                    if tx
-                        .send(super::AppEvent::IconExtracted { action_id, result })
-                        .is_err()
-                    {
-                        log::debug!("事件通道已关闭，图标提取结果丢弃");
-                    }
-                    ctx.request_repaint();
-                });
-            if let Err(e) = spawned {
-                log::warn!("无法启动图标提取线程：{e}");
-            }
-        }
         let name = action.name.clone();
+        let action_id = action.id.clone();
+        let launch_target = crate::icon::simple_launch_target(&action);
         self.config.actions.push(action);
         if self.persist() {
+            if let Some(target) = launch_target {
+                self.spawn_launch_icon_extraction(action_id, target);
+            }
             self.set_toast(
                 super::ToastKind::Success,
                 format!("已添加「{name}」到面板，右键方格可编辑"),
@@ -806,6 +1129,89 @@ impl QuickerApp {
             );
         }
     }
+
+    /// 在后台线程提取目标程序图标（PowerShell 冷启动约 1 秒，不能卡住 UI）；
+    /// 成功后经 `AppEvent::IconExtracted` 回填并落盘，失败则保留内置矢量图标。
+    fn spawn_launch_icon_extraction(&self, action_id: String, target: PathBuf) {
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("quicker-icon".to_owned())
+            .spawn(move || {
+                let result = crate::icon::extract_file_icon(&target);
+                if tx
+                    .send(super::AppEvent::IconExtracted { action_id, result })
+                    .is_err()
+                {
+                    log::debug!("事件通道已关闭，图标提取结果丢弃");
+                }
+                ctx.request_repaint();
+            });
+        if let Err(e) = spawned {
+            log::warn!("无法启动图标提取线程：{e}");
+        }
+    }
+}
+
+/// 已安装软件列表的一行（36 高 + 系统 8px 行距 = 44px 节距）；返回是否被点击。
+fn app_picker_row(ui: &mut Ui, pal: &Palette, app: &InstalledApp) -> bool {
+    let width = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 36.0), Sense::click());
+    let t = ui
+        .ctx()
+        .animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.12);
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let p = ui.painter();
+    let r = rect.shrink2(vec2(0.0, 1.0));
+    if t > 0.01 {
+        p.rect(
+            r,
+            CornerRadius::same(9),
+            pal.accent_soft((8.0 + 24.0 * t) as u8),
+            Stroke::NONE,
+            StrokeKind::Inside,
+        );
+    }
+    let chip = Rect::from_center_size(pos2(r.left() + 4.0 + 14.0, r.center().y), vec2(28.0, 28.0));
+    p.rect(
+        chip,
+        CornerRadius::same(8),
+        pal.surface_raised,
+        Stroke::new(1.0, pal.border),
+        StrokeKind::Inside,
+    );
+    draw_icon(
+        p,
+        chip.center(),
+        14.0,
+        Glyph::Box,
+        mix(pal.text_muted, pal.accent_text, t),
+        1.6,
+    );
+    let text_x = chip.right() + 10.0;
+    let max_w = (r.right() - 8.0 - text_x).max(20.0);
+    let name_font = theme::font_semibold(12.5);
+    let name = icons::fit_text(p, &app.name, name_font.clone(), max_w);
+    p.text(
+        pos2(text_x, r.center().y - 7.5),
+        Align2::LEFT_CENTER,
+        name,
+        name_font,
+        pal.text,
+    );
+    let path_text = app.path.display().to_string();
+    let path_font = theme::font_body(10.5);
+    let path_fitted = icons::fit_text(p, &path_text, path_font.clone(), max_w);
+    p.text(
+        pos2(text_x, r.center().y + 8.0),
+        Align2::LEFT_CENTER,
+        path_fitted,
+        path_font,
+        pal.text_faint,
+    );
+    resp.on_hover_text(path_text).clicked()
 }
 
 #[cfg(test)]
@@ -832,10 +1238,43 @@ mod tests {
                 pos: pos2(3.0, 4.0),
                 just_opened: true,
             }),
+            app_picker: Some(AppPicker::default()),
         };
         ui.reset_for_open();
         assert!(ui.menu.is_none());
         assert!(ui.create_menu.is_none());
+        assert!(ui.app_picker.is_none());
+    }
+
+    #[test]
+    fn filter_apps_matches_name_and_path_case_insensitively() {
+        let apps = vec![
+            InstalledApp {
+                name: "QQ".to_owned(),
+                path: PathBuf::from(r"D:\software\NTQQ\QQ.exe"),
+            },
+            InstalledApp {
+                name: "微信".to_owned(),
+                path: PathBuf::from(r"D:\Apps\WeChat\WeChat.exe"),
+            },
+            InstalledApp {
+                name: "Visual Studio Code".to_owned(),
+                path: PathBuf::from(r"C:\Program Files\Microsoft VS Code\Code.exe"),
+            },
+        ];
+        assert_eq!(filter_apps(&apps, "").len(), 3, "空关键字返回全部");
+        assert_eq!(filter_apps(&apps, "  ").len(), 3, "纯空白返回全部");
+        let names = |q: &str| -> Vec<String> {
+            filter_apps(&apps, q)
+                .into_iter()
+                .map(|a| a.name.clone())
+                .collect()
+        };
+        assert_eq!(names("qq"), vec!["QQ"], "名称忽略大小写");
+        assert_eq!(names("WECHAT"), vec!["微信"], "exe 文件名 / 路径匹配");
+        assert_eq!(names("visual"), vec!["Visual Studio Code"]);
+        assert_eq!(names("code.exe"), vec!["Visual Studio Code"]);
+        assert!(names("不存在的软件").is_empty());
     }
 
     #[test]
