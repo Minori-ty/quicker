@@ -1,0 +1,36 @@
+name: Release
+
+# 仅在推送 v 开头的 tag（如 v0.1.0）时触发：编译 release 版 exe 并作为 GitHub Release 附件发布
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Release ${{ github.ref_name }}
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release exe
+        run: cargo build --release --locked
+
+      - name: Create GitHub Release and upload exe
+        uses: softprops/action-gh-release@v2
+        with:
+          name: ${{ github.ref_name }}
+          tag_name: ${{ github.ref_name }}
+          files: target/release/quicker-panel.exe
+          fail_on_unmatched_files: true
+          generate_release_notes: true
