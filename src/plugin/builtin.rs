@@ -570,163 +570,6 @@ impl ActionPlugin for HttpPlugin {
 // screenshot
 // ---------------------------------------------------------------------------
 
-/// 框选截图的超时时间：用户最多可在框选遮罩上停留 3 分钟。
-const SHOT_TIMEOUT: Duration = Duration::from_secs(180);
-
-/// 框选截图脚本：在虚拟桌面全屏显示预先截好的画面并压暗，拖动鼠标框选后从原图裁剪保存 PNG。
-///
-/// 注意：脚本开头把进程设为 Per-Monitor V2 DPI 感知，否则 PowerShell 在 150% 缩放的屏幕上
-/// 只能拿到被虚拟化后的逻辑分辨率（截图会模糊、坐标对不上）。
-const SHOT_SCRIPT: &str = r#"
-$ErrorActionPreference = 'Stop'
-try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
-trap {
-    Write-Output ("SCRIPT_ERROR: " + $_.Exception.Message + " (line " + $_.InvocationInfo.ScriptLineNumber + ")")
-    exit 1
-}
-Add-Type -TypeDefinition @"
-using System;
-using System.Runtime.InteropServices;
-public static class DpiHelper {
-    [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
-    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
-    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
-    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
-    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
-    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
-    [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
-    [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
-}
-"@
-try {
-    if (-not [DpiHelper]::SetProcessDpiAwarenessContext([IntPtr](-4))) { [DpiHelper]::SetProcessDPIAware() | Out-Null }
-} catch {
-    try { [DpiHelper]::SetProcessDPIAware() | Out-Null } catch { }
-}
-Add-Type -AssemblyName System.Windows.Forms
-Add-Type -AssemblyName System.Drawing
-$outPath = $env:QUICKER_SHOT_PATH
-if ([string]::IsNullOrWhiteSpace($outPath)) { [Console]::Error.WriteLine('missing QUICKER_SHOT_PATH'); exit 1 }
-$vs = [System.Windows.Forms.SystemInformation]::VirtualScreen
-$full = New-Object System.Drawing.Bitmap $vs.Width, $vs.Height
-$g = [System.Drawing.Graphics]::FromImage($full)
-$g.CopyFromScreen($vs.Left, $vs.Top, 0, 0, $full.Size, [System.Drawing.CopyPixelOperation]::SourceCopy)
-$g.Dispose()
-$dim = New-Object System.Drawing.Bitmap $vs.Width, $vs.Height
-$dg = [System.Drawing.Graphics]::FromImage($dim)
-$dg.DrawImage($full, (New-Object System.Drawing.Rectangle 0, 0, $vs.Width, $vs.Height), 0, 0, $vs.Width, $vs.Height, [System.Drawing.GraphicsUnit]::Pixel)
-$brush = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(150, 0, 0, 0))
-$dg.FillRectangle($brush, 0, 0, $vs.Width, $vs.Height)
-$brush.Dispose()
-$dg.Dispose()
-
-$form = New-Object System.Windows.Forms.Form
-$form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
-$form.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
-$form.Bounds = $vs
-$form.TopMost = $true
-$form.ShowInTaskbar = $false
-$form.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::None
-$form.KeyPreview = $true
-$form.Cursor = [System.Windows.Forms.Cursors]::Cross
-$form.BackColor = [System.Drawing.Color]::Black
-
-$state = @{ selecting = $false; x0 = 0; y0 = 0; x1 = 0; y1 = 0; done = $false; cancel = $false }
-
-$form.add_Paint({
-    param($s, $e)
-    $gr = $e.Graphics
-    $gr.DrawImage($dim, (New-Object System.Drawing.Rectangle 0, 0, $vs.Width, $vs.Height), 0, 0, $vs.Width, $vs.Height, [System.Drawing.GraphicsUnit]::Pixel)
-    $st = $state
-    if ($st.selecting -or $st.done) {
-        $x = [Math]::Min($st.x0, $st.x1); $y = [Math]::Min($st.y0, $st.y1)
-        $w = [Math]::Abs($st.x1 - $st.x0); $h = [Math]::Abs($st.y1 - $st.y0)
-        if ($w -gt 0 -and $h -gt 0) {
-            $rect = New-Object System.Drawing.Rectangle $x, $y, $w, $h
-            $gr.DrawImage($full, $rect, $rect, [System.Drawing.GraphicsUnit]::Pixel)
-            $pen = New-Object System.Drawing.Pen ([System.Drawing.Color]::FromArgb(255, 34, 197, 94)), 2
-            $gr.DrawRectangle($pen, $x, $y, $w, $h)
-            $pen.Dispose()
-            $font = New-Object System.Drawing.Font('Segoe UI', 10)
-            $text = "$w x $h"
-            $sz = $gr.MeasureString($text, $font)
-            $lx = $x + 4; $ly = $y - $sz.Height - 4; if ($ly -lt 0) { $ly = $y + 4 }
-            $bg = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(210, 15, 23, 42))
-            $gr.FillRectangle($bg, $lx, $ly, $sz.Width + 8, $sz.Height + 2)
-            $fg = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::White)
-            $gr.DrawString($text, $font, $fg, $lx + 4, $ly + 1)
-            $bg.Dispose(); $fg.Dispose(); $font.Dispose()
-        }
-    }
-})
-
-$form.add_MouseDown({
-    param($s, $e)
-    if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Right) { $state.cancel = $true; $form.Close(); return }
-    if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left) {
-        $state.selecting = $true; $state.done = $false
-        $state.x0 = $e.X; $state.y0 = $e.Y; $state.x1 = $e.X; $state.y1 = $e.Y
-        $form.Invalidate()
-    }
-})
-$form.add_MouseMove({
-    param($s, $e)
-    if ($state.selecting) { $state.x1 = $e.X; $state.y1 = $e.Y; $form.Invalidate() }
-})
-$form.add_MouseUp({
-    param($s, $e)
-    if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left -and $state.selecting) {
-        $state.selecting = $false
-        $state.x1 = $e.X; $state.y1 = $e.Y
-        $w = [Math]::Abs($state.x1 - $state.x0); $h = [Math]::Abs($state.y1 - $state.y0)
-        if ($w -lt 2 -or $h -lt 2) { $state.done = $false; $form.Invalidate(); return }
-        $state.done = $true
-        $form.Close()
-    }
-})
-$form.add_KeyDown({
-    param($s, $e)
-    if ($e.KeyCode -eq [System.Windows.Forms.Keys]::Escape) { $state.cancel = $true; $form.Close() }
-})
-$form.add_Shown({
-    param($s, $e)
-    # 强制把遮罩窗口带到最前并取得键盘焦点（否则 Esc 会发给之前的窗口）
-    try {
-        $handle = $form.Handle
-        $fg = [DpiHelper]::GetForegroundWindow()
-        $fgPid = 0
-        $fgThread = [DpiHelper]::GetWindowThreadProcessId($fg, [ref]$fgPid)
-        $curThread = [DpiHelper]::GetCurrentThreadId()
-        if ($fgThread -ne 0 -and $fgThread -ne $curThread) { [DpiHelper]::AttachThreadInput($curThread, $fgThread, $true) | Out-Null }
-        [DpiHelper]::ShowWindow($handle, 5) | Out-Null
-        [DpiHelper]::SetForegroundWindow($handle) | Out-Null
-        $form.Activate()
-        if ($fgThread -ne 0 -and $fgThread -ne $curThread) { [DpiHelper]::AttachThreadInput($curThread, $fgThread, $false) | Out-Null }
-    } catch { }
-})
-
-[void]$form.ShowDialog()
-$form.Dispose()
-if ($state.cancel -or -not $state.done) {
-    $full.Dispose(); $dim.Dispose()
-    [Console]::Error.WriteLine('cancelled')
-    exit 2
-}
-$x = [Math]::Min($state.x0, $state.x1); $y = [Math]::Min($state.y0, $state.y1)
-$w = [Math]::Abs($state.x1 - $state.x0); $h = [Math]::Abs($state.y1 - $state.y0)
-$x = [Math]::Max(0, [Math]::Min($x, $vs.Width - 1)); $y = [Math]::Max(0, [Math]::Min($y, $vs.Height - 1))
-if ($x + $w -gt $vs.Width) { $w = $vs.Width - $x }
-if ($y + $h -gt $vs.Height) { $h = $vs.Height - $y }
-$rect = New-Object System.Drawing.Rectangle $x, $y, $w, $h
-$crop = $full.Clone($rect, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
-$crop.Save($outPath, [System.Drawing.Imaging.ImageFormat]::Png)
-$crop.Dispose()
-$full.Dispose()
-$dim.Dispose()
-Write-Output ("OK " + $w + " " + $h)
-exit 0
-"#;
-
 /// 框选截图：弹出全屏遮罩让用户拖拽选择屏幕区域，保存为 PNG 并返回文件路径。
 pub struct ScreenshotPlugin;
 
@@ -772,47 +615,25 @@ impl ActionPlugin for ScreenshotPlugin {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let path = dir.join(format!("quicker-shot-{stamp}.png"));
-        let output = crate::ps::run_script(
-            SHOT_SCRIPT,
-            &[("QUICKER_SHOT_PATH", path.as_os_str())],
-            SHOT_TIMEOUT,
-        )
-        .map_err(|e| match e {
-            crate::ps::PsError::Unsupported => {
-                PluginError::Execution("当前系统不支持框选截图".to_owned())
+        // 交给程序启动时预热好的常驻截图助手：只发一行请求，遮罩通常一两百毫秒内出现
+        match crate::shot::capture(&path, crate::shot::CAPTURE_TIMEOUT) {
+            Ok(crate::shot::ShotReply::Cancelled) => Err(PluginError::Cancelled),
+            Ok(crate::shot::ShotReply::Ok { width, height }) => {
+                let meta = std::fs::metadata(&path).map_err(|e| {
+                    PluginError::Execution(format!("截图失败：未生成图片文件（{e}）"))
+                })?;
+                if meta.len() == 0 {
+                    return Err(PluginError::Execution("截图失败：图片文件为空".to_owned()));
+                }
+                log::info!(
+                    "框选截图已保存：{}（{width}×{height}，{} 字节）",
+                    path.display(),
+                    meta.len()
+                );
+                Ok(path.display().to_string())
             }
-            crate::ps::PsError::Timeout => {
-                PluginError::Execution("截图超时：未在 3 分钟内完成框选".to_owned())
-            }
-            crate::ps::PsError::Spawn(io_err) => {
-                PluginError::Execution(format!("启动截图进程失败：{io_err}"))
-            }
-        })?;
-        if !output.success {
-            let stderr = output.stderr.trim();
-            if output.exit_code == Some(2) || stderr.contains("cancelled") {
-                return Err(PluginError::Cancelled);
-            }
-            // 脚本自己捕获的异常写在 stdout 的 SCRIPT_ERROR: 行里（比 PowerShell 默认错误输出更可靠）
-            let script_error = output
-                .stdout
-                .lines()
-                .map(str::trim)
-                .find_map(|line| line.strip_prefix("SCRIPT_ERROR:"))
-                .map(|msg| msg.trim().to_owned());
-            let reason = script_error
-                .or_else(|| first_non_empty_line(stderr))
-                .or_else(|| first_non_empty_line(&output.stdout))
-                .unwrap_or_else(|| format!("退出码 {:?}", output.exit_code));
-            return Err(PluginError::Execution(format!("截图失败：{reason}")));
+            Err(e) => Err(PluginError::Execution(format!("截图失败：{e}"))),
         }
-        let meta = std::fs::metadata(&path)
-            .map_err(|e| PluginError::Execution(format!("截图失败：未生成图片文件（{e}）")))?;
-        if meta.len() == 0 {
-            return Err(PluginError::Execution("截图失败：图片文件为空".to_owned()));
-        }
-        log::info!("框选截图已保存：{}（{} 字节）", path.display(), meta.len());
-        Ok(path.display().to_string())
     }
 
     fn origin(&self) -> PluginOrigin {

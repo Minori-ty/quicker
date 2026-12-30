@@ -171,6 +171,8 @@ pub struct QuickerApp {
     last_panel_pos: Option<Pos2>,
     /// 当前登记给输入监听线程的面板物理矩形（`[left, top, right, bottom)`，已含容差）。
     last_panel_rect: Option<(i32, i32, i32, i32)>,
+    /// 管理面板打开时长按呼出快捷面板：记录面板关闭后要回到的管理页（`None` 表示关闭后直接隐藏）。
+    panel_returns_to: Option<manager::ManagerPage>,
     pub(super) toast: Option<Toast>,
     first_frame: bool,
     exec_in_flight: usize,
@@ -256,6 +258,7 @@ impl QuickerApp {
             last_sent_size: None,
             last_panel_pos: None,
             last_panel_rect: None,
+            panel_returns_to: None,
             toast: None,
             first_frame: true,
             exec_in_flight: 0,
@@ -269,6 +272,8 @@ impl QuickerApp {
                 expires_at: 10.0,
             });
         }
+        // 后台预热常驻截图助手（加载 .NET + 编译双缓冲遮罩窗口），第一次框选截图无需再等几秒
+        crate::shot::prewarm();
         app
     }
 
@@ -411,7 +416,9 @@ impl QuickerApp {
         self.mode = Mode::Manager;
         self.panel.menu = None;
         self.last_panel_rect = None;
-        self.watcher.set_suppressed(true);
+        self.panel_returns_to = None;
+        // 管理面板打开时仍允许长按右键呼出快捷面板，所以不暂停长按检测
+        self.watcher.set_suppressed(false);
         self.watcher.set_outside_close(None);
         self.manager.on_open(page, &self.secrets);
         // 管理面板是普通窗口：不置顶（允许其他软件点击前置），显示在任务栏中
@@ -432,6 +439,7 @@ impl QuickerApp {
         self.panel.create_menu = None;
         self.panel.app_picker = None;
         self.last_panel_rect = None;
+        self.panel_returns_to = None;
         self.watcher.set_suppressed(true);
         self.watcher.set_outside_close(None);
         self.manager.form = Some(form);
@@ -464,6 +472,15 @@ impl QuickerApp {
         }
     }
 
+    /// 关闭浮窗面板：如果它是在管理面板打开时长按呼出的，就回到原来的管理页；否则隐藏窗口。
+    pub(super) fn dismiss_panel(&mut self) {
+        if let Some(page) = self.panel_returns_to.take() {
+            self.open_manager(page);
+        } else {
+            self.hide_window();
+        }
+    }
+
     /// 隐藏窗口并回到后台待命状态。
     pub(super) fn hide_window(&mut self) {
         self.mode = Mode::Hidden;
@@ -471,6 +488,7 @@ impl QuickerApp {
         self.panel.create_menu = None;
         self.panel.app_picker = None;
         self.last_panel_rect = None;
+        self.panel_returns_to = None;
         self.watcher.set_suppressed(false);
         self.watcher.set_outside_close(None);
         self.last_sent_size = None;
@@ -515,6 +533,8 @@ impl QuickerApp {
             return;
         }
         if self.mode == Mode::Panel {
+            // 点击方格执行动作：面板关闭后不再回到管理面板
+            self.panel_returns_to = None;
             self.hide_window();
         }
         let registry = self.registry.clone();
@@ -578,8 +598,18 @@ impl QuickerApp {
         match ev {
             AppEvent::HotkeyShow { x, y } => {
                 log::debug!("收到长按右键事件：({x},{y}) 当前模式={:?}", self.mode);
-                if self.mode == Mode::Hidden {
-                    self.show_panel_at_physical(x, y);
+                match self.mode {
+                    Mode::Hidden => {
+                        self.panel_returns_to = None;
+                        self.show_panel_at_physical(x, y);
+                    }
+                    Mode::Manager => {
+                        // 管理面板打开时也可长按右键呼出快捷面板：面板暂时接管窗口，
+                        // 关闭面板（Esc / 点外面）后回到原来的管理页；若点了方格执行动作则不再回来。
+                        self.panel_returns_to = Some(self.manager.page);
+                        self.show_panel_at_physical(x, y);
+                    }
+                    Mode::Panel | Mode::Editor => {}
                 }
             }
             AppEvent::AiDone { seq, result } => {
@@ -623,7 +653,7 @@ impl QuickerApp {
                         return;
                     }
                 }
-                self.hide_window();
+                self.dismiss_panel();
             }
             AppEvent::Tray(action) => self.handle_tray_action(action),
             AppEvent::IconExtracted { action_id, result } => match result {
@@ -706,12 +736,12 @@ impl eframe::App for QuickerApp {
         if esc {
             match self.mode {
                 Mode::Panel => {
-                    // 有浮层时先关浮层（选择已安装软件 → 右键 / 新建菜单），再按一次 Esc 才隐藏面板
+                    // 有浮层时先关浮层（选择已安装软件 → 右键 / 新建菜单），再按一次 Esc 才关闭面板
                     if self.panel.app_picker.take().is_none()
                         && self.panel.create_menu.take().is_none()
                         && self.panel.menu.take().is_none()
                     {
-                        self.hide_window();
+                        self.dismiss_panel();
                         return;
                     }
                 }

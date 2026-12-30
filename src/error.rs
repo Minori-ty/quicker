@@ -65,6 +65,34 @@ pub enum PluginError {
     InvalidManifest(String),
 }
 
+/// 框选截图助手（常驻遮罩进程）相关的错误。
+#[derive(Debug, Error)]
+pub enum ShotError {
+    /// 当前系统不支持框选截图（仅 Windows 实现）。
+    #[error("当前系统不支持框选截图")]
+    Unsupported,
+
+    /// 无法启动截图助手进程。
+    #[error("启动截图助手失败：{0}")]
+    Spawn(String),
+
+    /// 截图助手未能在限定时间内就绪。
+    #[error("截图助手启动失败：{0}")]
+    Startup(String),
+
+    /// 截图助手执行出错（遮罩脚本抛错、进程退出等）。
+    #[error("{0}")]
+    Worker(String),
+
+    /// 截图助手返回了无法识别的结果。
+    #[error("截图助手返回了无法识别的结果：{0}")]
+    BadReply(String),
+
+    /// 等待用户框选超时，遮罩进程已被结束。
+    #[error("截图超时：未在 3 分钟内完成框选")]
+    Timeout,
+}
+
 /// 调用 DeepSeek（或兼容 OpenAI Chat Completions 的服务）时的错误。
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum AiError {

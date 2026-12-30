@@ -1,6 +1,7 @@
 //! Windows PowerShell 辅助：以 `-EncodedCommand` 方式运行只读脚本并读取文本输出。
 //!
-//! 仅用于图标提取（[`crate::icon`]）与已安装软件扫描（[`crate::installed`]）。
+//! 用于图标提取（[`crate::icon`]）、已安装软件扫描（[`crate::installed`]）与常驻截图助手
+//! （[`crate::shot`]，复用 [`encode_command`]）。
 //! 脚本经 base64(UTF-16LE) 编码后传入，彻底避开命令行转义与中文编码问题；
 //! 本模块只调用 [`std::process::Command`]，不接触 FFI / `unsafe`。
 
@@ -34,7 +35,7 @@ pub enum PsError {
 }
 
 /// 把脚本编码为 `-EncodedCommand` 要求的 base64(UTF-16LE) 文本。
-fn encode_command(script: &str) -> String {
+pub(crate) fn encode_command(script: &str) -> String {
     use base64::Engine as _;
     let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
     base64::engine::general_purpose::STANDARD.encode(utf16)
