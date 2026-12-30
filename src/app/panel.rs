@@ -4,8 +4,9 @@
 //! 过渡动画由 `animate_bool_with_time` 驱动（约 120ms）。
 //!
 //! 交互约定：
-//! - 已占用方格：左键运行；右键弹出「运行 / 编辑 / 复制一份 / 删除」菜单；
-//! - 空白方格：悬停浮现「＋」，点击弹出新建菜单（打开软件 / 文件 / 文件夹直接创建，组合动作走 AI 或手动编辑器）；
+//! - 已占用方格：左键运行；右键弹出「运行 / 编辑 / 复制 / 删除」菜单，「复制」把动作配置以 JSON 放进剪贴板；
+//! - 空白方格：悬停浮现「＋」，左键弹出新建菜单（打开软件 / 文件 / 文件夹直接创建，组合动作走 AI 或手动编辑器）；
+//!   右键检测剪贴板里的动作配置，合法则可粘贴安装（追加到第一个空格）；
 //! - 标题区与底部提示区可按住拖动整个面板（`ViewportCommand::StartDrag` 交给系统移动窗口）。
 
 use std::path::{Path, PathBuf};
@@ -16,7 +17,7 @@ use eframe::egui::{
     Painter, Pos2, Rect, RichText, ScrollArea, Sense, Shadow, Stroke, StrokeKind, Ui, UiBuilder,
     ViewportCommand,
 };
-use serde_json::json;
+use serde_json::{json, Value};
 
 use super::icons::{self, draw_icon, Glyph};
 use super::theme::{self, accent_colors, mix, AccentSet, Palette};
@@ -26,6 +27,7 @@ use crate::installed::InstalledApp;
 use crate::model::{
     next_action_id, Accent, Action, IconId, Step, GRID_COLS, GRID_ROWS, MAX_ACTIONS,
 };
+use crate::plugin::PluginRegistry;
 
 /// 面板内边距（紧凑网格：四周只留很窄的边）。
 pub const PANEL_PAD: f32 = 8.0;
@@ -73,6 +75,19 @@ pub struct CreateMenu {
     pub just_opened: bool,
 }
 
+/// 空白格右键「粘贴动作」菜单状态。
+#[derive(Debug, Clone)]
+pub struct PasteMenu {
+    /// 右键点中的空格下标（0..MAX_ACTIONS）。
+    pub slot: usize,
+    /// 菜单期望出现的左上角位置（窗口坐标）。
+    pub pos: Pos2,
+    /// 剪贴板检测结果：合法动作（待安装并分配新 id）或不可粘贴的原因。
+    pub candidate: Result<Action, String>,
+    /// 是否刚在本帧创建：egui `Area` 首帧返回的矩形尚未定位，需跳过这一帧的「点击外部」判定。
+    pub just_opened: bool,
+}
+
 /// 「选择已安装的软件」浮层的扫描状态。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum AppScanState {
@@ -111,6 +126,39 @@ pub fn filter_apps<'a>(apps: &'a [InstalledApp], query: &str) -> Vec<&'a Install
         .collect()
 }
 
+/// 从剪贴板文本解析出可安装的动作：JSON 结构与动作字段合规、插件存在，
+/// 且不含模板的静态参数通过插件校验（含 `{{...}}` 模板的步骤在运行时解析后再校验）。
+pub(crate) fn parse_pasted_action(text: &str, registry: &PluginRegistry) -> Result<Action, String> {
+    let action = Action::from_clipboard_json(text).map_err(|e| e.to_string())?;
+    for (i, step) in action.steps.iter().enumerate() {
+        let Some(plugin) = registry.get(&step.plugin) else {
+            return Err(format!("第 {} 步的插件 `{}` 不存在", i + 1, step.plugin));
+        };
+        if !params_contain_template(&step.params) {
+            plugin
+                .validate(&step.params)
+                .map_err(|e| format!("第 {} 步参数不符合插件要求：{e}", i + 1))?;
+        }
+    }
+    Ok(action)
+}
+
+/// 参数里是否含有 `{{...}}` 模板。
+fn params_contain_template(value: &Value) -> bool {
+    match value {
+        Value::String(text) => text.contains("{{"),
+        Value::Array(items) => items.iter().any(params_contain_template),
+        Value::Object(map) => map.values().any(params_contain_template),
+        _ => false,
+    }
+}
+
+/// 读取系统剪贴板文本（空白格右键检测可粘贴动作配置时使用）。
+fn read_system_clipboard_text() -> Option<String> {
+    let mut clipboard = arboard::Clipboard::new().ok()?;
+    clipboard.get_text().ok()
+}
+
 /// 面板的瞬时 UI 状态。
 #[derive(Debug, Default)]
 pub struct PanelUi {
@@ -118,6 +166,8 @@ pub struct PanelUi {
     pub menu: Option<TileMenu>,
     /// 当前打开的新建菜单（点击空白格「＋」触发）。
     pub create_menu: Option<CreateMenu>,
+    /// 当前打开的空白格右键粘贴菜单。
+    pub paste_menu: Option<PasteMenu>,
     /// 「打开软件」时先选择已安装软件的浮层。
     pub app_picker: Option<AppPicker>,
 }
@@ -127,6 +177,7 @@ impl PanelUi {
     pub fn reset_for_open(&mut self) {
         self.menu = None;
         self.create_menu = None;
+        self.paste_menu = None;
         self.app_picker = None;
     }
 }
@@ -477,6 +528,7 @@ impl QuickerApp {
         let mut clicked_action: Option<String> = None;
         let mut tile_menu_open: Option<(String, Pos2)> = None;
         let mut create_menu_open: Option<Pos2> = None;
+        let mut paste_menu_open: Option<(usize, Pos2)> = None;
 
         for i in 0..MAX_ACTIONS {
             let col = i % GRID_COLS;
@@ -522,14 +574,16 @@ impl QuickerApp {
                     tile_menu_open = Some((action.id.clone(), pos));
                 }
             } else {
-                // 空白格子：鼠标悬停时浮现「＋」，点击弹出新建菜单
+                // 空白格子：鼠标悬停时浮现「＋」，左键弹出新建菜单，右键检测剪贴板里的动作配置
                 let resp = ui
                     .interact(
                         rect,
                         ui.make_persistent_id(("tile_empty", i)),
                         Sense::click(),
                     )
-                    .on_hover_text("新建动作：直接打开软件 / 文件 / 文件夹，或用 AI 生成组合动作");
+                    .on_hover_text(
+                        "左键新建动作（打开软件 / 文件 / 文件夹 / AI 生成）；右键粘贴剪贴板里的动作配置",
+                    );
                 let hovered = resp.hovered();
                 let t = ctx.animate_bool_with_time(resp.id.with("hover"), hovered, 0.14);
                 if hovered {
@@ -542,6 +596,12 @@ impl QuickerApp {
                             .unwrap_or_else(|| rect.left_top()),
                     );
                 }
+                if resp.secondary_clicked() {
+                    let pos = ctx
+                        .input(|inp| inp.pointer.interact_pos())
+                        .unwrap_or_else(|| rect.left_top());
+                    paste_menu_open = Some((i, pos));
+                }
             }
         }
 
@@ -553,7 +613,7 @@ impl QuickerApp {
                     panel.bottom() - PANEL_FOOTER_H / 2.0 - 1.0,
                 ),
                 Align2::CENTER_CENTER,
-                "左键运行 · 右键编辑 / 删除 · 拖动标题移动 · Esc 关闭",
+                "左键运行 · 右键编辑 / 复制 / 删除 · 空白格右键粘贴 · Esc 关闭",
                 theme::font_body(10.5),
                 pal.text_faint,
             );
@@ -568,6 +628,7 @@ impl QuickerApp {
         }
         if let Some((id, pos)) = tile_menu_open {
             self.panel.create_menu = None;
+            self.panel.paste_menu = None;
             self.panel.menu = Some(TileMenu {
                 action_id: id,
                 pos,
@@ -576,8 +637,21 @@ impl QuickerApp {
         }
         if let Some(pos) = create_menu_open {
             self.panel.menu = None;
+            self.panel.paste_menu = None;
             self.panel.create_menu = Some(CreateMenu {
                 pos,
+                just_opened: true,
+            });
+        }
+        if let Some((slot, pos)) = paste_menu_open {
+            self.panel.menu = None;
+            self.panel.create_menu = None;
+            self.panel.app_picker = None;
+            let candidate = self.clipboard_paste_candidate();
+            self.panel.paste_menu = Some(PasteMenu {
+                slot,
+                pos,
+                candidate,
                 just_opened: true,
             });
         }
@@ -587,6 +661,8 @@ impl QuickerApp {
             self.ui_tile_menu(ui, &pal, panel);
         } else if self.panel.create_menu.is_some() {
             self.ui_create_menu(ui, &pal, panel);
+        } else if self.panel.paste_menu.is_some() {
+            self.ui_paste_menu(ui, &pal, panel);
         }
     }
 
@@ -609,7 +685,7 @@ impl QuickerApp {
 
         let mut run = false;
         let mut edit = false;
-        let mut duplicate = false;
+        let mut copy = false;
         let mut delete = false;
 
         let area = Area::new(Id::unique("tile_context_menu"))
@@ -640,8 +716,8 @@ impl QuickerApp {
                     if widgets::menu_item(ui, pal, Glyph::Pencil, "编辑", false).clicked() {
                         edit = true;
                     }
-                    if widgets::menu_item(ui, pal, Glyph::Copy, "复制一份", false).clicked() {
-                        duplicate = true;
+                    if widgets::menu_item(ui, pal, Glyph::Copy, "复制", false).clicked() {
+                        copy = true;
                     }
                     if widgets::menu_item(ui, pal, Glyph::Trash, "删除", true).clicked() {
                         delete = true;
@@ -667,9 +743,9 @@ impl QuickerApp {
             self.panel.menu = None;
             // 右键「编辑」：打开独立的「编辑动作」窗口，只编辑这一个动作
             self.open_action_editor(&menu.action_id);
-        } else if duplicate {
+        } else if copy {
             self.panel.menu = None;
-            self.duplicate_action(&menu.action_id);
+            self.copy_action_to_clipboard(&menu.action_id);
         } else if delete {
             self.panel.menu = None;
             self.delete_action(&menu.action_id);
@@ -777,10 +853,136 @@ impl QuickerApp {
         }
     }
 
+    /// 读取系统剪贴板并校验是否为可安装的动作配置。
+    fn clipboard_paste_candidate(&self) -> Result<Action, String> {
+        let text = read_system_clipboard_text().ok_or_else(|| "剪贴板里没有文本内容".to_owned())?;
+        parse_pasted_action(&text, &self.registry)
+    }
+
+    /// 空白格右键菜单：展示剪贴板检测结果——合法则提供「安装「动作名」」，否则说明不可粘贴的原因。
+    fn ui_paste_menu(&mut self, ui: &mut Ui, pal: &Palette, panel: Rect) {
+        let ctx = ui.ctx().clone();
+        let Some(menu) = self.panel.paste_menu.clone() else {
+            return;
+        };
+        let menu_w = 236.0;
+        let header_h = 26.0;
+        let footer_h = 18.0;
+        let pad = 6.0;
+        let content_w = menu_w - pad * 2.0;
+        let menu_h = pad * 2.0 + header_h + 2.0 + 32.0 + 2.0 + footer_h;
+        let pos = clamp_menu_pos(menu.pos, panel, menu_w, menu_h);
+        let next_slot = self.config.actions.len() + 1;
+        let mut install = false;
+
+        let area = Area::new(Id::unique("tile_paste_menu"))
+            .order(Order::Foreground)
+            .fixed_pos(pos)
+            .show(&ctx, |ui| {
+                popup_frame(pal, pad).show(ui, |ui| {
+                    ui.set_width(content_w);
+                    ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+                    let (head_rect, _) =
+                        ui.allocate_exact_size(vec2(content_w, header_h), Sense::hover());
+                    ui.painter().text(
+                        pos2(head_rect.left() + 10.0, head_rect.center().y),
+                        Align2::LEFT_CENTER,
+                        "粘贴动作",
+                        theme::font_semibold(11.5),
+                        pal.text_faint,
+                    );
+                    ui.painter().text(
+                        pos2(head_rect.right() - 10.0, head_rect.center().y),
+                        Align2::RIGHT_CENTER,
+                        format!("安装到第 {next_slot} 格"),
+                        theme::font_body(10.5),
+                        pal.text_faint,
+                    );
+                    match &menu.candidate {
+                        Ok(action) => {
+                            let label = icons::fit_text(
+                                ui.painter(),
+                                &format!("安装「{}」", action.name),
+                                theme::font_body(12.5),
+                                content_w - 34.0 - 8.0,
+                            );
+                            if widgets::menu_item(ui, pal, Glyph::Copy, &label, false).clicked() {
+                                install = true;
+                            }
+                            let detail = if action.description.is_empty() {
+                                format!("共 {} 个步骤", action.steps.len())
+                            } else {
+                                format!("{} 个步骤 · {}", action.steps.len(), action.description)
+                            };
+                            let detail = icons::fit_text(
+                                ui.painter(),
+                                &detail,
+                                theme::font_body(10.5),
+                                content_w - 20.0,
+                            );
+                            let (foot_rect, _) =
+                                ui.allocate_exact_size(vec2(content_w, footer_h), Sense::hover());
+                            ui.painter().text(
+                                pos2(foot_rect.left() + 10.0, foot_rect.center().y),
+                                Align2::LEFT_CENTER,
+                                detail,
+                                theme::font_body(10.5),
+                                pal.text_faint,
+                            );
+                        }
+                        Err(reason) => {
+                            let label = icons::fit_text(
+                                ui.painter(),
+                                "剪贴板里没有有效的动作配置",
+                                theme::font_body(12.5),
+                                content_w - 34.0 - 8.0,
+                            );
+                            widgets::menu_item_disabled(ui, pal, Glyph::Alert, &label);
+                            let detail = icons::fit_text(
+                                ui.painter(),
+                                reason,
+                                theme::font_body(10.5),
+                                content_w - 20.0,
+                            );
+                            let (foot_rect, _) =
+                                ui.allocate_exact_size(vec2(content_w, footer_h), Sense::hover());
+                            ui.painter().text(
+                                pos2(foot_rect.left() + 10.0, foot_rect.center().y),
+                                Align2::LEFT_CENTER,
+                                detail,
+                                theme::font_body(10.5),
+                                pal.text_faint,
+                            );
+                        }
+                    }
+                });
+            });
+        let area_rect = area.response.rect;
+        let just_opened = self
+            .panel
+            .paste_menu
+            .as_mut()
+            .is_some_and(|m| std::mem::take(&mut m.just_opened));
+        let clicked_outside = !just_opened
+            && ctx.input(|i| {
+                i.pointer.any_click()
+                    && !area_rect.contains(i.pointer.interact_pos().unwrap_or(Pos2::ZERO))
+            });
+        if install {
+            self.panel.paste_menu = None;
+            if let Ok(action) = &menu.candidate {
+                self.paste_action(action.clone());
+            }
+        } else if clicked_outside {
+            self.panel.paste_menu = None;
+        }
+    }
+
     /// 打开「选择已安装的软件」浮层并在后台扫描已安装的软件（同一次运行内复用扫描缓存）。
     pub(super) fn open_app_picker(&mut self) {
         self.panel.menu = None;
         self.panel.create_menu = None;
+        self.panel.paste_menu = None;
         if let Some(apps) = self.installed_apps.clone() {
             self.panel.app_picker = Some(AppPicker {
                 query: String::new(),
@@ -1247,7 +1449,7 @@ mod tests {
     }
 
     #[test]
-    fn reset_clears_both_menus() {
+    fn reset_clears_all_menus() {
         let mut ui = PanelUi {
             menu: Some(TileMenu {
                 action_id: "a".to_owned(),
@@ -1258,12 +1460,94 @@ mod tests {
                 pos: pos2(3.0, 4.0),
                 just_opened: true,
             }),
+            paste_menu: Some(PasteMenu {
+                slot: 1,
+                pos: pos2(5.0, 6.0),
+                candidate: Err("无效".to_owned()),
+                just_opened: true,
+            }),
             app_picker: Some(AppPicker::default()),
         };
         ui.reset_for_open();
         assert!(ui.menu.is_none());
         assert!(ui.create_menu.is_none());
+        assert!(ui.paste_menu.is_none());
         assert!(ui.app_picker.is_none());
+    }
+
+    #[test]
+    fn pasted_action_validates_structure_plugins_and_static_params() {
+        let registry = PluginRegistry::with_builtins();
+        let valid = r#"{
+            "id": "a-source",
+            "name": "打开记事本",
+            "icon": "file",
+            "color": "sky",
+            "description": "测试粘贴",
+            "steps": [{"plugin": "launch", "params": {"path": "C:\\Windows\\System32\\notepad.exe"}}]
+        }"#;
+        let action = parse_pasted_action(valid, &registry).expect("合法动作配置应可粘贴");
+        assert_eq!(action.name, "打开记事本");
+        assert_eq!(action.steps.len(), 1);
+
+        // 省略 id 也能解析（粘贴时会重新分配）
+        let without_id = r#"{"name":"等待","steps":[{"plugin":"wait","params":{"ms":200}}]}"#;
+        let action = parse_pasted_action(without_id, &registry).expect("省略 id 应可粘贴");
+        assert_eq!(action.name, "等待");
+        assert!(action.id.is_empty());
+
+        // 模板参数跳过静态校验，但结构仍要合法
+        let templated = r#"{"name":"打开上一步网址","steps":[
+            {"plugin":"clipboard","params":{}},
+            {"plugin":"open","params":{"target":"{{prev}}"}}
+        ]}"#;
+        assert!(parse_pasted_action(templated, &registry).is_ok());
+
+        // 各类不符合规范的输入
+        let cases = [
+            ("", "剪贴板为空"),
+            ("not json", "不是合法的动作配置 JSON"),
+            (r#"{"name":"空步骤","steps":[]}"#, "至少需要 1 个步骤"),
+            (
+                r#"{"name":"","steps":[{"plugin":"wait","params":{"ms":1}}]}"#,
+                "名称不能为空",
+            ),
+            (
+                r#"{"name":"未知插件","steps":[{"plugin":"ghost","params":{}}]}"#,
+                "不存在",
+            ),
+            (
+                r#"{"name":"坏参数","steps":[{"plugin":"wait","params":{}}]}"#,
+                "不符合插件要求",
+            ),
+            (
+                r#"{"name":"坏图标","steps":[{"plugin":"wait","params":{"ms":1}}],"icon_image":{"width":4,"height":4,"rgba":"!!!"}}"#,
+                "图标数据无效",
+            ),
+        ];
+        for (text, expected) in cases {
+            let err = parse_pasted_action(text, &registry).expect_err("应拒绝不规范配置");
+            assert!(err.contains(expected), "错误「{err}」应包含「{expected}」");
+        }
+    }
+
+    #[test]
+    fn action_clipboard_json_roundtrips() {
+        let mut action = Action::new(
+            &[],
+            " 以图搜图 ",
+            IconId::Globe,
+            Accent::Sky,
+            vec![Step::new("screenshot", json!({}))],
+        );
+        action.description = " 截图搜索 ".to_owned();
+        let json = action.to_clipboard_json().expect("序列化");
+        assert!(json.contains("\"name\": \"以图搜图\""), "{json}");
+        let parsed = Action::from_clipboard_json(&json).expect("反序列化");
+        assert_eq!(parsed.name, "以图搜图");
+        assert_eq!(parsed.description, "截图搜索");
+        assert_eq!(parsed.id, action.id);
+        assert_eq!(parsed.steps, action.steps);
     }
 
     #[test]

@@ -597,6 +597,65 @@ impl Action {
         }
         Ok(())
     }
+
+    /// 序列化为可放进剪贴板传递的动作配置 JSON（格式化输出，含自定义图标等全部字段）。
+    ///
+    /// # Errors
+    ///
+    /// 理论上的序列化失败会以 [`crate::error::ConfigError::Parse`] 返回。
+    pub fn to_clipboard_json(&self) -> Result<String, crate::error::ConfigError> {
+        let mut clean = self.clone();
+        clean.name = clean.name.trim().to_owned();
+        clean.description = clean.description.trim().to_owned();
+        Ok(serde_json::to_string_pretty(&clean)?)
+    }
+
+    /// 解析并校验来自剪贴板的单动作配置 JSON（`id` 可省略，粘贴安装时会重新分配）。
+    ///
+    /// 只做结构校验（同 [`Action::validate`]）；插件是否存在、静态参数是否合法由调用方检查。
+    ///
+    /// # Errors
+    ///
+    /// 内容为空、不是合法 JSON、缺少必需字段或不满足 [`Action::validate`] 时返回
+    /// [`crate::error::ConfigError::Invalid`]。
+    pub fn from_clipboard_json(text: &str) -> Result<Self, crate::error::ConfigError> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err(crate::error::ConfigError::Invalid("剪贴板为空".to_owned()));
+        }
+        let parsed: ClipboardAction = serde_json::from_str(trimmed).map_err(|e| {
+            crate::error::ConfigError::Invalid(format!("不是合法的动作配置 JSON：{e}"))
+        })?;
+        let action = Self {
+            id: parsed.id.trim().to_owned(),
+            name: parsed.name.trim().to_owned(),
+            icon: parsed.icon,
+            color: parsed.color,
+            description: parsed.description.trim().to_owned(),
+            steps: parsed.steps,
+            icon_image: parsed.icon_image,
+        };
+        action.validate()?;
+        Ok(action)
+    }
+}
+
+/// 剪贴板动作配置的解析形态：`id` 可省略（粘贴时会分配新 id）。
+#[derive(Deserialize)]
+struct ClipboardAction {
+    #[serde(default)]
+    id: String,
+    name: String,
+    #[serde(default)]
+    icon: IconId,
+    #[serde(default)]
+    color: Accent,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    steps: Vec<Step>,
+    #[serde(default)]
+    icon_image: Option<IconImage>,
 }
 
 /// 完整配置：设置 + 有序的动作列表（动作顺序即面板方格顺序）。

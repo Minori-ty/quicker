@@ -27,7 +27,7 @@ use crate::config::ConfigStore;
 use crate::error::AiError;
 use crate::executor::{run_action, RunReport};
 use crate::hotkey::{is_outside_rect, InputWatcher, WatcherEvent};
-use crate::model::{next_action_id, Config, MAX_NAME_CHARS};
+use crate::model::{next_action_id, Config};
 use crate::plugin::PluginRegistry;
 
 pub use manager::{ManagerPage, ManagerUi};
@@ -443,6 +443,8 @@ impl QuickerApp {
         );
         self.mode = Mode::Manager;
         self.panel.menu = None;
+        self.panel.create_menu = None;
+        self.panel.paste_menu = None;
         self.last_panel_rect = None;
         self.panel_returns_to = None;
         // 管理面板打开时仍允许长按右键呼出快捷面板，所以不暂停长按检测，并开启右键松开守卫
@@ -466,6 +468,7 @@ impl QuickerApp {
         self.mode = Mode::Editor;
         self.panel.menu = None;
         self.panel.create_menu = None;
+        self.panel.paste_menu = None;
         self.panel.app_picker = None;
         self.last_panel_rect = None;
         self.panel_returns_to = None;
@@ -516,6 +519,7 @@ impl QuickerApp {
         self.mode = Mode::Hidden;
         self.panel.menu = None;
         self.panel.create_menu = None;
+        self.panel.paste_menu = None;
         self.panel.app_picker = None;
         self.last_panel_rect = None;
         self.panel_returns_to = None;
@@ -588,29 +592,47 @@ impl QuickerApp {
         }
     }
 
-    /// 复制一个动作并插入其后（受面板容量限制）。
-    pub(super) fn duplicate_action(&mut self, action_id: &str) {
-        let Some(idx) = self.config.index_of(action_id) else {
+    /// 把动作配置序列化为 JSON 复制到系统剪贴板（可在任意空白格右键粘贴安装）。
+    pub(super) fn copy_action_to_clipboard(&mut self, action_id: &str) {
+        let Some(action) = self
+            .config
+            .actions
+            .iter()
+            .find(|a| a.id == action_id)
+            .cloned()
+        else {
             return;
         };
+        match action.to_clipboard_json() {
+            Ok(json) => {
+                self.ctx.copy_text(json);
+                log::info!("已复制动作配置到剪贴板：{}（{}）", action.name, action.id);
+                self.set_toast(
+                    ToastKind::Success,
+                    format!("已复制「{}」的配置，可在空白格右键粘贴", action.name),
+                );
+            }
+            Err(e) => {
+                log::warn!("复制动作配置失败：{e}");
+                self.set_toast(ToastKind::Error, format!("复制动作配置失败：{e}"));
+            }
+        }
+    }
+
+    /// 把剪贴板中已校验的动作配置安装到面板（追加到第一个空格，自动分配新 id）。
+    pub(super) fn paste_action(&mut self, mut action: crate::model::Action) {
         if self.config.actions.len() >= self.config.max_actions() {
-            self.set_toast(
-                ToastKind::Error,
-                "面板已满，无法再复制动作（可减少列数或删除其他动作）".to_owned(),
-            );
+            self.set_toast(ToastKind::Error, "面板已满，无法再安装动作".to_owned());
             return;
         }
-        let mut copy = self.config.actions[idx].clone();
-        copy.id = next_action_id(&self.config.actions);
-        let mut name = format!("{} 副本", copy.name);
-        if name.chars().count() > MAX_NAME_CHARS {
-            name = name.chars().take(MAX_NAME_CHARS).collect();
-        }
-        copy.name = name;
-        let toast_name = copy.name.clone();
-        self.config.actions.insert(idx + 1, copy);
+        action.id = next_action_id(&self.config.actions);
+        action.name = action.name.trim().to_owned();
+        action.description = action.description.trim().to_owned();
+        let name = action.name.clone();
+        log::info!("从剪贴板安装动作：{}（{}）", action.name, action.id);
+        self.config.actions.push(action);
         if self.persist() {
-            self.set_toast(ToastKind::Success, format!("已复制为「{toast_name}」"));
+            self.set_toast(ToastKind::Success, format!("已安装动作「{name}」"));
         }
     }
 
@@ -777,6 +799,7 @@ impl eframe::App for QuickerApp {
                     // 有浮层时先关浮层（选择已安装软件 → 右键 / 新建菜单），再按一次 Esc 才关闭面板
                     if self.panel.app_picker.take().is_none()
                         && self.panel.create_menu.take().is_none()
+                        && self.panel.paste_menu.take().is_none()
                         && self.panel.menu.take().is_none()
                     {
                         self.dismiss_panel();

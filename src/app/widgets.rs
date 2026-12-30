@@ -505,6 +505,30 @@ pub fn menu_item(ui: &mut Ui, pal: &Palette, glyph: Glyph, label: &str, danger: 
     resp
 }
 
+/// 不可点击的菜单项：灰色文字 + 无悬停高亮（用于说明当前没有可执行操作）。
+pub fn menu_item_disabled(ui: &mut Ui, pal: &Palette, glyph: Glyph, label: &str) -> Response {
+    let width = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 32.0), Sense::hover());
+    let fg = mix(pal.text_faint, pal.surface, 0.28);
+    let p = ui.painter();
+    draw_icon(
+        p,
+        pos2(rect.left() + 17.0, rect.center().y),
+        15.0,
+        glyph,
+        fg,
+        1.7,
+    );
+    p.text(
+        pos2(rect.left() + 34.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        theme::font_body(12.5),
+        fg,
+    );
+    resp
+}
+
 /// 旋转加载指示器（自动请求重绘）。
 pub fn spinner(ui: &mut Ui, pal: &Palette, size: f32) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
