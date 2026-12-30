@@ -32,6 +32,10 @@ ureq = { version = "3.6", default-features = false, features = ["native-tls", "j
 rfd = "0.18"
 # 用系统默认程序打开文件、目录与网址
 open = "5"
+# 读取系统剪贴板文本（「读取剪贴板」内置插件；与 eframe 的 clipboard 特性共用同一版本）
+arboard = "3.7"
+# 命令标准输出解码：UTF-8 失败时回退 GB18030（兼容中文 Windows 命令提示符的 OEM 代码页）
+encoding_rs = "0.8"
 # 自定义程序图标（RGBA 位图）在配置 JSON 中的 base64 编解码
 base64 = "0.23"
 # 日志

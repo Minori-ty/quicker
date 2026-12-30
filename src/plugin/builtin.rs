@@ -1,4 +1,4 @@
-//! 内置动作插件：启动程序、打开路径/网址、执行命令、等待、HTTP 请求。
+//! 内置动作插件：启动程序、打开路径/网址、执行命令、读取剪贴板、等待、HTTP 请求、框选截图、上传文件。
 //!
 //! 每个插件都是零大小（或仅含静态描述）的普通结构体，编译进主程序，
 //! 不需要运行时动态库；需要扩展时优先写外部清单插件（见 [`super::external`]）。
@@ -22,6 +22,7 @@ pub fn builtin_plugins() -> Vec<Arc<dyn ActionPlugin>> {
         Arc::new(LaunchPlugin),
         Arc::new(OpenPlugin),
         Arc::new(ShellPlugin),
+        Arc::new(ClipboardPlugin),
         Arc::new(WaitPlugin),
         Arc::new(HttpPlugin),
         Arc::new(ScreenshotPlugin),
@@ -104,12 +105,31 @@ fn truncate_chars(text: &str, max: usize) -> String {
     }
 }
 
+/// 解码命令的标准输出 / 标准错误：优先按 UTF-8，失败时回退 GB18030。
+///
+/// Windows 命令提示符与 Windows PowerShell 5.1 重定向输出时按系统 OEM 代码页（中文系统为 CP936 / GBK）
+/// 编码，直接 `from_utf8_lossy` 会把中文变成替换字符，这里用 GB18030 兜底（GBK 的超集）。
+fn decode_command_output(bytes: &[u8]) -> String {
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_owned(),
+        Err(_) => {
+            let (decoded, _, _) = encoding_rs::GB18030.decode(bytes);
+            decoded.into_owned()
+        }
+    }
+}
+
 /// 构造系统命令解释器调用。
 fn shell_command(command: &str) -> Command {
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
         let mut cmd = Command::new("cmd");
-        cmd.args(["/C", command]);
+        // raw_arg 把命令文本原样接在 `/C ` 后面：若用普通 arg，Rust 会给整条命令套外层引号并把内部
+        // 双引号转义成 `\"`，cmd 不认反斜杠转义，`powershell -Command "(...)"` 之类的命令就会被拆坏
+        //（引号与括号变成字面量输出，而不是被 PowerShell 执行）。
+        cmd.arg("/C").raw_arg(command);
         cmd
     }
     #[cfg(not(windows))]
@@ -365,18 +385,79 @@ impl ActionPlugin for ShellPlugin {
             .output()
             .map_err(|e| PluginError::Execution(format!("执行命令失败：{e}")))?;
         if output.status.success() {
-            Ok("命令执行完成".to_owned())
+            // 成功时把标准输出（去首尾空白）作为步骤输出，供后续步骤的 {{prev}} / {{stepN}} 使用；
+            // 没有输出（如 exit 0）才退回固定提示语。
+            let stdout = decode_command_output(&output.stdout);
+            let trimmed = stdout.trim();
+            if trimmed.is_empty() {
+                Ok("命令执行完成".to_owned())
+            } else {
+                Ok(trimmed.to_owned())
+            }
         } else {
             let code = output
                 .status
                 .code()
                 .map_or_else(|| "未知".to_owned(), |c| c.to_string());
-            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stderr = decode_command_output(&output.stderr);
             match first_non_empty_line(&stderr) {
                 Some(line) => Err(PluginError::Execution(format!("命令退出码 {code}：{line}"))),
                 None => Err(PluginError::Execution(format!("命令退出码 {code}"))),
             }
         }
+    }
+
+    fn origin(&self) -> PluginOrigin {
+        PluginOrigin::Builtin
+    }
+}
+
+// ---------------------------------------------------------------------------
+// clipboard
+// ---------------------------------------------------------------------------
+
+/// 读取剪贴板：把系统剪贴板里的文本作为步骤输出，供后续步骤拼接（搜索、打开网址等）。
+pub struct ClipboardPlugin;
+
+/// 整理剪贴板文本：按需去掉首尾空白；空文本返回中文错误。
+fn normalize_clipboard_text(raw: &str, trim: bool) -> Result<String, PluginError> {
+    let text = if trim { raw.trim() } else { raw };
+    if text.is_empty() {
+        return Err(PluginError::Execution("剪贴板中没有文本内容".to_owned()));
+    }
+    Ok(text.to_owned())
+}
+
+impl ActionPlugin for ClipboardPlugin {
+    fn id(&self) -> &str {
+        "clipboard"
+    }
+
+    fn name(&self) -> &str {
+        "读取剪贴板"
+    }
+
+    fn description(&self) -> &str {
+        "读取系统剪贴板中的文本并作为步骤输出，常用于关键词搜索、拼接网址"
+    }
+
+    fn params(&self) -> Vec<ParamSpec> {
+        vec![ParamSpec::new("trim", "去掉首尾空白", ParamKind::Bool)
+            .help("默认开启：去掉文本首尾的空格、制表符与换行，方便直接拼进网址")]
+    }
+
+    fn execute(&self, params: &Value, _ctx: &ExecContext<'_>) -> Result<String, PluginError> {
+        let trim = param_bool(params, "trim").unwrap_or(true);
+        let mut clipboard = arboard::Clipboard::new()
+            .map_err(|e| PluginError::Execution(format!("无法访问系统剪贴板：{e}")))?;
+        let raw = match clipboard.get_text() {
+            Ok(text) => text,
+            Err(arboard::Error::ContentNotAvailable) => {
+                return Err(PluginError::Execution("剪贴板中没有文本内容".to_owned()));
+            }
+            Err(e) => return Err(PluginError::Execution(format!("读取剪贴板失败：{e}"))),
+        };
+        normalize_clipboard_text(&raw, trim)
     }
 
     fn origin(&self) -> PluginOrigin {
@@ -1020,8 +1101,50 @@ mod tests {
             .expect_err("非零退出码应报错");
         assert!(err.to_string().contains("退出码 3"), "{err}");
 
+        let echo = plugin
+            .execute(&json!({"command": "echo hi"}), &ctx)
+            .expect("echo 应成功");
+        assert_eq!(echo, "hi");
+
         let ok_cmd = if cfg!(windows) { "exit 0" } else { "true" };
-        assert!(plugin.execute(&json!({"command": ok_cmd}), &ctx).is_ok());
+        let silent = plugin
+            .execute(&json!({"command": ok_cmd}), &ctx)
+            .expect("空输出命令应成功");
+        assert_eq!(silent, "命令执行完成");
+    }
+
+    #[test]
+    fn decodes_command_output_from_utf8_and_gb18030() {
+        assert_eq!(decode_command_output("你好".as_bytes()), "你好");
+        assert_eq!(decode_command_output(b"\xEF\xBB\xBFhello\r\n"), "hello\r\n");
+        // 「你好」在中文 Windows 命令提示符下的 GBK 字节
+        assert_eq!(decode_command_output(b"\xC4\xE3\xBA\xC3"), "你好");
+    }
+
+    #[test]
+    fn clipboard_plugin_validates_and_normalizes_text() {
+        let cancel = AtomicBool::new(false);
+        let ctx = ctx_with(&cancel);
+        let plugin = ClipboardPlugin;
+        assert_eq!(plugin.id(), "clipboard");
+        assert!(plugin.validate(&json!({})).is_ok());
+        assert!(plugin.validate(&json!({"trim": true})).is_ok());
+        assert!(plugin.validate(&json!({"trim": "maybe"})).is_err());
+        assert!(plugin.validate(&json!("not-an-object")).is_err());
+
+        assert_eq!(
+            normalize_clipboard_text("  hello\r\n", true).expect("trim"),
+            "hello"
+        );
+        assert_eq!(
+            normalize_clipboard_text("  hello  ", false).expect("keep"),
+            "  hello  "
+        );
+        let err = normalize_clipboard_text(" \r\n\t", true).expect_err("whitespace only");
+        assert!(err.to_string().contains("没有文本内容"), "{err}");
+        assert!(normalize_clipboard_text("", false).is_err());
+        // 真实读取依赖桌面剪贴板，仅验证不会 panic / 以中文错误返回。
+        let _ = plugin.execute(&json!({}), &ctx);
     }
 
     #[test]

@@ -155,7 +155,7 @@ fn broken_manifest_is_reported_but_other_plugins_still_load() {
     let registry = PluginRegistry::load(&dir);
     assert!(registry.contains("good-ext"));
     assert!(registry.manifest_path("good-ext").is_some());
-    assert_eq!(registry.all().len(), 8, "7 个内置 + 1 个有效外部");
+    assert_eq!(registry.all().len(), 9, "8 个内置 + 1 个有效外部");
     assert_eq!(registry.warnings().len(), 2, "{:?}", registry.warnings());
     // 重名时保留内置 launch，而不是被外部清单覆盖
     assert_eq!(
