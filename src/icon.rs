@@ -79,7 +79,12 @@ fn decode_hex(text: &str) -> Option<Vec<u8>> {
 }
 
 /// 把逐行存储的 BGRA 像素（可能带行填充）转换为紧凑的 RGBA8。
-fn bgra_to_rgba(width: usize, height: usize, stride: usize, bytes: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn bgra_to_rgba(
+    width: usize,
+    height: usize,
+    stride: usize,
+    bytes: &[u8],
+) -> Option<Vec<u8>> {
     if width == 0 || height == 0 || stride < width.checked_mul(4)? {
         return None;
     }

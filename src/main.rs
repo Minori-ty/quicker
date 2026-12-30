@@ -43,13 +43,14 @@ fn main() -> eframe::Result {
     }
 
     let options = eframe::NativeOptions {
+        // 说明：窗口默认不属于置顶（管理面板允许被其他软件点击前置），置顶只在浮窗面板模式下
+        // 通过 WindowLevel::AlwaysOnTop 动态切换；窗口需显示在任务栏中（管理面板可最小化 / 从任务栏恢复）。
         viewport: egui::ViewportBuilder::default()
             .with_title("快捷面板")
             .with_decorations(false)
             .with_transparent(true)
             .with_visible(false)
-            .with_always_on_top()
-            .with_taskbar(false)
+            .with_taskbar(true)
             .with_resizable(false)
             .with_icon(egui::IconData {
                 rgba: APP_ICON_RGBA.to_vec(),

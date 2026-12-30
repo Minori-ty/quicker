@@ -82,36 +82,66 @@ pub fn run_script(
         .spawn()
         .map_err(PsError::Spawn)?;
 
+    // 在等待进程退出的同时用两个线程持续读取 stdout / stderr：
+    // 扫描已安装软件时输出包含所有图标数据（可达数百 KB），如果等进程退出后再读，
+    // 子进程会因管道缓冲区写满而阻塞，双方互相等待直到超时。
+    let stdout_reader = {
+        let mut pipe = child.stdout.take();
+        std::thread::spawn(move || {
+            let mut buf = String::new();
+            if let Some(pipe) = pipe.as_mut() {
+                if let Err(e) = pipe.read_to_string(&mut buf) {
+                    log::debug!("读取 PowerShell 标准输出失败：{e}");
+                }
+            }
+            buf
+        })
+    };
+    let stderr_reader = {
+        let mut pipe = child.stderr.take();
+        std::thread::spawn(move || {
+            let mut buf = String::new();
+            if let Some(pipe) = pipe.as_mut() {
+                if let Err(e) = pipe.read_to_string(&mut buf) {
+                    log::debug!("读取 PowerShell 标准错误失败：{e}");
+                }
+            }
+            buf
+        })
+    };
+
     let started = Instant::now();
-    loop {
+    let wait_result: Result<(), PsError> = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(_)) => break Ok(()),
             Ok(None) => {
                 if started.elapsed() > timeout {
                     stop_child(&mut child);
-                    return Err(PsError::Timeout);
+                    break Err(PsError::Timeout);
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
             Err(e) => {
                 stop_child(&mut child);
-                return Err(PsError::Spawn(e));
+                break Err(PsError::Spawn(e));
             }
         }
-    }
-
-    let mut stdout = String::new();
-    if let Some(mut pipe) = child.stdout.take() {
-        if let Err(e) = pipe.read_to_string(&mut stdout) {
-            log::debug!("读取 PowerShell 标准输出失败：{e}");
+    };
+    let stdout = match stdout_reader.join() {
+        Ok(text) => text,
+        Err(_) => {
+            log::warn!("读取 PowerShell 标准输出的线程异常结束");
+            String::new()
         }
-    }
-    let mut stderr = String::new();
-    if let Some(mut pipe) = child.stderr.take() {
-        if let Err(e) = pipe.read_to_string(&mut stderr) {
-            log::debug!("读取 PowerShell 标准错误失败：{e}");
+    };
+    let stderr = match stderr_reader.join() {
+        Ok(text) => text,
+        Err(_) => {
+            log::warn!("读取 PowerShell 标准错误的线程异常结束");
+            String::new()
         }
-    }
+    };
+    wait_result?;
     let status = child.wait().map_err(PsError::Spawn)?;
     Ok(PsOutput {
         stdout,

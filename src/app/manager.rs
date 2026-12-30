@@ -321,7 +321,7 @@ impl QuickerApp {
         painter.text(
             pos2(logo.right() + 10.0, logo.center().y - 8.0),
             Align2::LEFT_CENTER,
-            "快捷面板",
+            "管理面板",
             theme::font_semibold(15.0),
             pal.text,
         );
@@ -418,38 +418,29 @@ impl QuickerApp {
             pal.text_faint,
         );
 
-        // 关闭按钮
+        // 右上角窗口按钮：最小化 + 关闭
         let close_rect = Rect::from_min_size(
             pos2(full.right() - PAD - 30.0, full.top() + 22.0),
             vec2(30.0, 30.0),
         );
-        let close_resp = ui
-            .interact(
-                close_rect,
-                ui.make_persistent_id("manager_close"),
-                Sense::click(),
-            )
-            .on_hover_text("关闭管理窗口（Esc）");
-        let ct = ctx.animate_bool_with_time(close_resp.id.with("h"), close_resp.hovered(), 0.12);
-        if close_resp.hovered() {
-            ctx.set_cursor_icon(CursorIcon::PointingHand);
+        let min_rect = Rect::from_min_size(
+            pos2(close_rect.left() - 8.0 - 30.0, full.top() + 22.0),
+            vec2(30.0, 30.0),
+        );
+        let min_id = ui.make_persistent_id("manager_minimize");
+        let close_id = ui.make_persistent_id("manager_close");
+        if window_control_button(ui, &pal, min_rect, Glyph::Minus, min_id, "最小化到任务栏")
+        {
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
         }
-        painter.rect(
+        if window_control_button(
+            ui,
+            &pal,
             close_rect,
-            CornerRadius::same(9),
-            pal.tint(pal.text, (ct * 24.0) as u8),
-            Stroke::NONE,
-            StrokeKind::Inside,
-        );
-        draw_icon(
-            &painter,
-            close_rect.center(),
-            15.0,
             Glyph::Close,
-            mix(pal.text_muted, pal.text, ct),
-            1.7,
-        );
-        if close_resp.clicked() {
+            close_id,
+            "关闭管理面板（Esc）",
+        ) {
             self.hide_window();
             return;
         }
@@ -1032,6 +1023,40 @@ fn paint_page_header(
     );
 }
 
+/// 自绘窗口控制按钮（右上角的最小化 / 关闭）；返回是否被点击。
+fn window_control_button(
+    ui: &mut Ui,
+    pal: &Palette,
+    rect: Rect,
+    glyph: Glyph,
+    id: Id,
+    tooltip: &str,
+) -> bool {
+    let ctx = ui.ctx().clone();
+    let resp = ui.interact(rect, id, Sense::click()).on_hover_text(tooltip);
+    let t = ctx.animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.12);
+    if resp.hovered() {
+        ctx.set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let p = ui.painter();
+    p.rect(
+        rect,
+        CornerRadius::same(9),
+        pal.tint(pal.text, (t * 24.0) as u8),
+        Stroke::NONE,
+        StrokeKind::Inside,
+    );
+    draw_icon(
+        p,
+        rect.center(),
+        15.0,
+        glyph,
+        mix(pal.text_muted, pal.text, t),
+        1.7,
+    );
+    resp.clicked()
+}
+
 /// 页面之间的通用滚动容器。
 fn page_scroll<R>(ui: &mut Ui, body: Rect, salt: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
     ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
@@ -1101,47 +1126,37 @@ fn page_editor(
         ),
         _ => "修改名称、图标、说明与执行步骤，保存后立即生效".to_owned(),
     };
-    paint_page_header(ui, pal, header, "编辑动作", &subtitle, 46.0);
+    paint_page_header(ui, pal, header, "编辑动作", &subtitle, 84.0);
 
-    // 关闭按钮（与主管理窗口同一位置与样式）
+    // 右上角窗口按钮：最小化 + 关闭（与主管理面板同一位置与样式）
     let close_rect = Rect::from_min_size(
         pos2(full.right() - PAD - 30.0, full.top() + 22.0),
         vec2(30.0, 30.0),
     );
-    let close_resp = ui
-        .interact(
-            close_rect,
-            ui.make_persistent_id("editor_close"),
-            Sense::click(),
-        )
-        .on_hover_text("关闭编辑窗口（Esc）");
-    let ct = ctx.animate_bool_with_time(close_resp.id.with("h"), close_resp.hovered(), 0.12);
-    if close_resp.hovered() {
-        ctx.set_cursor_icon(CursorIcon::PointingHand);
+    let min_rect = Rect::from_min_size(
+        pos2(close_rect.left() - 8.0 - 30.0, full.top() + 22.0),
+        vec2(30.0, 30.0),
+    );
+    let min_id = ui.make_persistent_id("editor_minimize");
+    let close_id = ui.make_persistent_id("editor_close");
+    if window_control_button(ui, pal, min_rect, Glyph::Minus, min_id, "最小化到任务栏") {
+        ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
     }
-    if close_resp.clicked() {
+    if window_control_button(
+        ui,
+        pal,
+        close_rect,
+        Glyph::Close,
+        close_id,
+        "关闭编辑窗口（Esc）",
+    ) {
         intent.close = true;
     }
-    ui.painter().rect(
-        close_rect,
-        CornerRadius::same(9),
-        pal.tint(pal.text, (ct * 24.0) as u8),
-        Stroke::NONE,
-        StrokeKind::Inside,
-    );
-    draw_icon(
-        ui.painter(),
-        close_rect.center(),
-        15.0,
-        Glyph::Close,
-        mix(pal.text_muted, pal.text, ct),
-        1.7,
-    );
 
-    // 拖动：标题区（关闭按钮左侧）
+    // 拖动：标题区（最小化按钮左侧）
     let drag_rect = Rect::from_min_max(
         pos2(full.left() + 8.0, full.top() + 8.0),
-        pos2(close_rect.left() - 6.0, full.top() + HEADER_AREA - 6.0),
+        pos2(min_rect.left() - 6.0, full.top() + HEADER_AREA - 6.0),
     );
     let drag_resp = ui.interact(
         drag_rect,
@@ -1706,7 +1721,8 @@ fn page_ai(
         header,
         "新建组合动作",
         "用一句话描述需求，DeepSeek 拆成有序步骤并自动校验参数",
-        46.0,
+        // 右上角最小化 + 关闭两个按钮（30 + 8 + 30）+ 边距
+        84.0,
     );
 
     let body = body_rect(full, inner);
@@ -2115,7 +2131,8 @@ fn page_settings(
         header,
         "设置",
         "面板行为、DeepSeek 接入与配置迁移；修改会立即生效并写入本机配置",
-        46.0,
+        // 右上角最小化 + 关闭两个按钮（30 + 8 + 30）+ 边距
+        84.0,
     );
 
     let body = body_rect(full, inner);

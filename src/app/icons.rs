@@ -8,7 +8,7 @@ use eframe::egui::{
     StrokeKind, TextureHandle, TextureOptions,
 };
 
-use crate::model::{Action, IconId};
+use crate::model::{Action, IconId, IconImage};
 
 /// 界面与动作共用的图标集合。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +59,8 @@ pub enum Glyph {
     Copy,
     /// 关闭叉号。
     Close,
+    /// 横线（最小化）。
+    Minus,
     /// 向上箭头。
     ArrowUp,
     /// 向下箭头。
@@ -125,15 +127,11 @@ pub fn draw_icon(
     pen.glyph(glyph);
 }
 
-/// 获取动作自定义位图图标（例如软件自带图标）的纹理，带缓存。
+/// 按缓存键获取位图图标的纹理：内容哈希不变时复用，内容变化（或换了一张图）时重新上传。
 ///
-/// 缓存存放在 egui 的临时数据中，按「动作 id」索引并用图标内容哈希校验：
-/// 内容变化（重新提取 / 清除 / 导入其他配置）会重新上传纹理，内容不变时每帧零开销。
-/// 没有自定义图标或图标数据非法时返回 `None`，调用方回退到内置矢量图标。
-pub fn action_bitmap(ctx: &Context, action: &Action) -> Option<TextureHandle> {
-    let image = action.icon_image.as_ref()?;
+/// 缓存存放在 egui 的临时数据中（`ctx.data`），图标数据非法时返回 `None`。
+pub fn cached_bitmap(ctx: &Context, key: Id, image: &IconImage) -> Option<TextureHandle> {
     let signature = image.content_hash();
-    let key = Id::unique(("action_bitmap", action.id.as_str()));
     if let Some((cached_sig, handle)) =
         ctx.data_mut(|data| data.get_temp::<(u64, TextureHandle)>(key))
     {
@@ -147,12 +145,26 @@ pub fn action_bitmap(ctx: &Context, action: &Action) -> Option<TextureHandle> {
         &pixels,
     );
     let handle = ctx.load_texture(
-        format!("action-bitmap-{}", action.id),
+        format!("bitmap-icon-{signature:016x}"),
         color,
         TextureOptions::LINEAR,
     );
     ctx.data_mut(|data| data.insert_temp(key, (signature, handle.clone())));
     Some(handle)
+}
+
+/// 获取动作自定义位图图标（例如软件自带图标）的纹理，带缓存。
+///
+/// 缓存按「动作 id」索引并用图标内容哈希校验：内容变化（重新提取 / 清除 / 导入其他配置）
+/// 会重新上传纹理，内容不变时每帧零开销。没有自定义图标或图标数据非法时返回 `None`，
+/// 调用方回退到内置矢量图标。
+pub fn action_bitmap(ctx: &Context, action: &Action) -> Option<TextureHandle> {
+    let image = action.icon_image.as_ref()?;
+    cached_bitmap(
+        ctx,
+        Id::unique(("action_bitmap", action.id.as_str())),
+        image,
+    )
 }
 
 /// 以 `center` 为中心绘制边长为 `size` 的位图图标。
@@ -410,6 +422,9 @@ impl Pen<'_> {
             Glyph::Close => {
                 self.line(&[(0.22, 0.22), (0.78, 0.78)]);
                 self.line(&[(0.78, 0.22), (0.22, 0.78)]);
+            }
+            Glyph::Minus => {
+                self.line(&[(0.20, 0.50), (0.80, 0.50)]);
             }
             Glyph::ArrowUp => {
                 self.line(&[(0.50, 0.84), (0.50, 0.18)]);

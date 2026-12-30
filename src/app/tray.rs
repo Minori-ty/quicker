@@ -1,4 +1,4 @@
-//! 系统托盘：在 Windows 通知区域显示应用图标，并提供「显示面板 / 打开管理窗口 / 退出」菜单。
+//! 系统托盘：在 Windows 通知区域显示应用图标，并提供「显示面板 / 打开管理面板 / 退出」菜单。
 //!
 //! 说明：
 //! - 托盘用 `tray-icon`（原生 Win32 通知区域）创建，图标复用 `assets/icon_32.rgba`；
@@ -39,7 +39,7 @@ impl TrayHandle {
     /// 图标数据非法、菜单构建失败或系统通知区域创建失败时返回中文错误说明。
     pub fn install(tx: Sender<AppEvent>, wake: Context) -> Result<Self, String> {
         let show = MenuItem::new("显示面板", true, None::<Accelerator>);
-        let manage = MenuItem::new("打开管理窗口", true, None::<Accelerator>);
+        let manage = MenuItem::new("打开管理面板", true, None::<Accelerator>);
         let quit = MenuItem::new("退出快捷面板", true, None::<Accelerator>);
         let separator = PredefinedMenuItem::separator();
 

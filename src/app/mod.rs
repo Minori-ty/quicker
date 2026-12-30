@@ -305,7 +305,14 @@ impl QuickerApp {
         self.ctx.input(|i| i.viewport().clone())
     }
 
-    fn send_show_commands(&mut self, pos: Pos2, size: Vec2) {
+    fn send_show_commands(&mut self, pos: Pos2, size: Vec2, title: &str, level: egui::WindowLevel) {
+        // 若窗口此前被最小化到任务栏，切回任何界面时都要先恢复显示
+        self.ctx
+            .send_viewport_cmd(ViewportCommand::Minimized(false));
+        self.ctx
+            .send_viewport_cmd(ViewportCommand::Title(title.to_owned()));
+        self.ctx
+            .send_viewport_cmd(ViewportCommand::WindowLevel(level));
         self.ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
         self.ctx
             .send_viewport_cmd(ViewportCommand::OuterPosition(pos));
@@ -314,6 +321,14 @@ impl QuickerApp {
         self.last_sent_size = Some(size);
         self.shown_at = Instant::now();
         self.ctx.request_repaint();
+    }
+
+    /// 把当前窗口从最小化恢复并带到前台（托盘菜单 / 点击托盘图标时使用）。
+    fn bring_to_front(&self) {
+        self.ctx
+            .send_viewport_cmd(ViewportCommand::Minimized(false));
+        self.ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        self.ctx.send_viewport_cmd(ViewportCommand::Focus);
     }
 
     /// 当前屏幕的物理像素 / 逻辑点比例（取不到时按 1.0）。
@@ -341,7 +356,8 @@ impl QuickerApp {
         let rect = physical_rect(pos, size, self.pixels_per_point());
         self.last_panel_rect = Some(rect);
         self.watcher.set_outside_close(Some(rect));
-        self.send_show_commands(pos, size);
+        // 浮窗面板置顶显示（快捷面板）；管理面板 / 编辑窗口则切回普通窗口层级
+        self.send_show_commands(pos, size, "快捷面板", egui::WindowLevel::AlwaysOnTop);
     }
 
     /// 以光标为中心呼出面板（物理像素坐标来自全局轮询）。
@@ -395,7 +411,8 @@ impl QuickerApp {
         self.watcher.set_suppressed(true);
         self.watcher.set_outside_close(None);
         self.manager.on_open(page, &self.secrets);
-        self.send_show_commands(pos, size);
+        // 管理面板是普通窗口：不置顶（允许其他软件点击前置），显示在任务栏中
+        self.send_show_commands(pos, size, "管理面板", egui::WindowLevel::Normal);
     }
 
     /// 打开独立的「编辑动作」窗口并装入表单（右键方格编辑，或 AI 草稿「在编辑器中微调」）。
@@ -415,7 +432,8 @@ impl QuickerApp {
         self.watcher.set_suppressed(true);
         self.watcher.set_outside_close(None);
         self.manager.form = Some(form);
-        self.send_show_commands(pos, size);
+        // 编辑窗口同样是普通窗口（不置顶、显示在任务栏）
+        self.send_show_commands(pos, size, "编辑动作", egui::WindowLevel::Normal);
     }
 
     /// 右键方格「编辑」：按动作 id 打开独立编辑窗口。
@@ -459,17 +477,11 @@ impl QuickerApp {
         match action {
             TrayAction::ShowPanel => match self.mode {
                 Mode::Hidden => self.show_panel_centered(),
-                // 面板 / 管理窗口 / 编辑窗口可见时不强行切换，只把当前窗口带到前台
-                Mode::Panel | Mode::Manager | Mode::Editor => {
-                    self.ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                    self.ctx.send_viewport_cmd(ViewportCommand::Focus);
-                }
+                // 面板 / 管理窗口 / 编辑窗口可见时不强行切换，只把当前窗口带到前台（含从最小化恢复）
+                Mode::Panel | Mode::Manager | Mode::Editor => self.bring_to_front(),
             },
             TrayAction::OpenManager => match self.mode {
-                Mode::Manager => {
-                    self.ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                    self.ctx.send_viewport_cmd(ViewportCommand::Focus);
-                }
+                Mode::Manager => self.bring_to_front(),
                 _ => self.open_manager(ManagerPage::AiCreate),
             },
             TrayAction::Quit => {

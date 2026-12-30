@@ -426,7 +426,7 @@ impl QuickerApp {
                 ui.make_persistent_id("panel_manage_btn"),
                 Sense::click(),
             )
-            .on_hover_text("打开管理窗口：新建组合动作 / 设置");
+            .on_hover_text("打开管理面板：新建组合动作 / 设置 / 退出");
         let mt = ctx.animate_bool_with_time(manage_resp.id.with("h"), manage_resp.hovered(), 0.12);
         if manage_resp.hovered() {
             ctx.set_cursor_icon(CursorIcon::PointingHand);
@@ -1098,6 +1098,10 @@ impl QuickerApp {
             build_simple_action(SimpleActionKind::Launch, &app.path, &self.config.actions);
         action.name = short_name(&app.name, 12);
         action.description = truncate_chars(&format!("启动 {}", app.name), 48);
+        // 扫描阶段已批量提取好软件图标，直接沿用，不必再启动脚本单独提取一次
+        if let Some(icon) = &app.icon {
+            action.icon_image = Some(icon.clone());
+        }
         if let Err(e) = action.validate() {
             self.set_toast(super::ToastKind::Error, e.to_string(), None);
             return;
@@ -1117,7 +1121,11 @@ impl QuickerApp {
         }
         let name = action.name.clone();
         let action_id = action.id.clone();
-        let launch_target = crate::icon::simple_launch_target(&action);
+        let launch_target = if action.icon_image.is_none() {
+            crate::icon::simple_launch_target(&action)
+        } else {
+            None
+        };
         self.config.actions.push(action);
         if self.persist() {
             if let Some(target) = launch_target {
@@ -1164,6 +1172,13 @@ fn app_picker_row(ui: &mut Ui, pal: &Palette, app: &InstalledApp) -> bool {
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
+    let icon = app.icon.as_ref().and_then(|image| {
+        icons::cached_bitmap(
+            ui.ctx(),
+            Id::unique(("app_picker_icon", app.path.as_path())),
+            image,
+        )
+    });
     let p = ui.painter();
     let r = rect.shrink2(vec2(0.0, 1.0));
     if t > 0.01 {
@@ -1176,21 +1191,32 @@ fn app_picker_row(ui: &mut Ui, pal: &Palette, app: &InstalledApp) -> bool {
         );
     }
     let chip = Rect::from_center_size(pos2(r.left() + 4.0 + 14.0, r.center().y), vec2(28.0, 28.0));
-    p.rect(
-        chip,
-        CornerRadius::same(8),
-        pal.surface_raised,
-        Stroke::new(1.0, pal.border),
-        StrokeKind::Inside,
-    );
-    draw_icon(
-        p,
-        chip.center(),
-        14.0,
-        Glyph::Box,
-        mix(pal.text_muted, pal.accent_text, t),
-        1.6,
-    );
+    if let Some(texture) = &icon {
+        p.rect(
+            chip,
+            CornerRadius::same(8),
+            pal.surface_raised,
+            Stroke::new(1.0, pal.border),
+            StrokeKind::Inside,
+        );
+        icons::paint_bitmap(p, chip.center(), 20.0, texture);
+    } else {
+        p.rect(
+            chip,
+            CornerRadius::same(8),
+            pal.surface_raised,
+            Stroke::new(1.0, pal.border),
+            StrokeKind::Inside,
+        );
+        draw_icon(
+            p,
+            chip.center(),
+            14.0,
+            Glyph::Box,
+            mix(pal.text_muted, pal.accent_text, t),
+            1.6,
+        );
+    }
     let text_x = chip.right() + 10.0;
     let max_w = (r.right() - 8.0 - text_x).max(20.0);
     let name_font = theme::font_semibold(12.5);
@@ -1253,14 +1279,17 @@ mod tests {
             InstalledApp {
                 name: "QQ".to_owned(),
                 path: PathBuf::from(r"D:\software\NTQQ\QQ.exe"),
+                icon: None,
             },
             InstalledApp {
                 name: "微信".to_owned(),
                 path: PathBuf::from(r"D:\Apps\WeChat\WeChat.exe"),
+                icon: None,
             },
             InstalledApp {
                 name: "Visual Studio Code".to_owned(),
                 path: PathBuf::from(r"C:\Program Files\Microsoft VS Code\Code.exe"),
+                icon: None,
             },
         ];
         assert_eq!(filter_apps(&apps, "").len(), 3, "空关键字返回全部");

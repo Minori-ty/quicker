@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::error::InstalledError;
+use crate::model::IconImage;
 use crate::ps::{run_script, PsError};
 
 /// 扫描超时（注册表 + 大量快捷方式时 PowerShell 可能较慢）。
@@ -17,13 +18,40 @@ pub const SCAN_TIMEOUT: Duration = Duration::from_secs(12);
 /// 最多返回的软件数量（防止极端环境下列表过长拖慢界面）。
 pub const MAX_APPS: usize = 300;
 
-/// PowerShell 扫描脚本：输出若干行 `base64(名称)\tbase64(exe 路径)`。
+/// PowerShell 扫描脚本：输出若干行 `base64(名称)\tbase64(exe 路径)\t图标字段`。
+///
+/// 图标字段格式为 `宽,高,行跨度,base64(BGRA 像素)`，同一进程里批量提取，避免逐个启动脚本。
 const PS_SCRIPT: &str = r#"
 $ErrorActionPreference = 'SilentlyContinue'
+Add-Type -AssemblyName System.Drawing
 $shell = New-Object -ComObject WScript.Shell
 $seen = @{}
 $lines = New-Object System.Collections.ArrayList
 $skipLeaf = @('explorer.exe', 'unins000.exe', 'uninst.exe', 'uninstall.exe', 'setup.exe', 'update.exe', 'updater.exe')
+function Get-IconField([string]$path) {
+    try {
+        $ico = [System.Drawing.Icon]::ExtractAssociatedIcon($path)
+        if ($null -eq $ico) { return '' }
+        $bmp = $ico.ToBitmap()
+        try {
+            $w = $bmp.Width
+            $h = $bmp.Height
+            $rect = New-Object System.Drawing.Rectangle 0, 0, $w, $h
+            $data = $bmp.LockBits($rect, [System.Drawing.Imaging.ImageLockMode]::ReadOnly, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+            try {
+                $stride = $data.Stride
+                $bytes = New-Object byte[] ($stride * $h)
+                [System.Runtime.InteropServices.Marshal]::Copy($data.Scan0, $bytes, 0, $bytes.Length)
+            } finally {
+                $bmp.UnlockBits($data)
+            }
+            return "$w,$h,$stride," + [Convert]::ToBase64String($bytes)
+        } finally {
+            $bmp.Dispose()
+            $ico.Dispose()
+        }
+    } catch { return '' }
+}
 function Add-App([string]$name, [string]$path) {
     if ([string]::IsNullOrWhiteSpace($name) -or [string]::IsNullOrWhiteSpace($path)) { return }
     $p = $path.Trim().Trim('"')
@@ -39,7 +67,8 @@ function Add-App([string]$name, [string]$path) {
     if ($n.Length -eq 0) { $n = [System.IO.Path]::GetFileNameWithoutExtension($p) }
     $bName = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($n))
     $bPath = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($p))
-    [void]$lines.Add($bName + "`t" + $bPath)
+    $iconField = Get-IconField $p
+    [void]$lines.Add($bName + "`t" + $bPath + "`t" + $iconField)
 }
 $dirs = @()
 try {
@@ -83,6 +112,8 @@ pub struct InstalledApp {
     pub name: String,
     /// 可执行文件完整路径（真实存在的 `.exe`）。
     pub path: PathBuf,
+    /// 软件自带图标（扫描时批量提取；提取失败为 `None`，界面回退通用图标）。
+    pub icon: Option<IconImage>,
 }
 
 /// 扫描本机已安装的软件（开始菜单快捷方式 + 注册表卸载项，按 exe 路径去重、按名称排序）。
@@ -117,7 +148,26 @@ fn decode_text(field: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-/// 解析扫描输出（每行 `base64(名称)\tbase64(路径)`），跳过坏行，按路径去重、按名称排序。
+/// 解析图标字段 `宽,高,行跨度,base64(BGRA)`；格式不合法时返回 `None`（不丢弃整个软件条目）。
+fn parse_icon_field(field: &str) -> Option<IconImage> {
+    let field = field.trim();
+    if field.is_empty() {
+        return None;
+    }
+    let mut parts = field.splitn(4, ',');
+    let width: u16 = parts.next()?.trim().parse().ok()?;
+    let height: u16 = parts.next()?.trim().parse().ok()?;
+    let stride: usize = parts.next()?.trim().parse().ok()?;
+    let data = parts.next()?;
+    use base64::Engine as _;
+    let bgra = base64::engine::general_purpose::STANDARD
+        .decode(data.trim().as_bytes())
+        .ok()?;
+    let rgba = crate::icon::bgra_to_rgba(usize::from(width), usize::from(height), stride, &bgra)?;
+    IconImage::from_rgba(width, height, &rgba)
+}
+
+/// 解析扫描输出（每行 `base64(名称)\tbase64(路径)\t图标字段`），跳过坏行，按路径去重、按名称排序。
 fn parse_apps_output(stdout: &str) -> Vec<InstalledApp> {
     let mut apps: Vec<InstalledApp> = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
@@ -126,9 +176,11 @@ fn parse_apps_output(stdout: &str) -> Vec<InstalledApp> {
         if line.is_empty() {
             continue;
         }
-        let Some((name_field, path_field)) = line.split_once('\t') else {
+        let mut fields = line.split('\t');
+        let (Some(name_field), Some(path_field)) = (fields.next(), fields.next()) else {
             continue;
         };
+        let icon_field = fields.next().unwrap_or("");
         let (Some(name), Some(path)) = (decode_text(name_field), decode_text(path_field)) else {
             continue;
         };
@@ -144,6 +196,7 @@ fn parse_apps_output(stdout: &str) -> Vec<InstalledApp> {
         apps.push(InstalledApp {
             name: name.to_owned(),
             path: PathBuf::from(path),
+            icon: parse_icon_field(icon_field),
         });
         if apps.len() >= MAX_APPS {
             break;
@@ -198,12 +251,64 @@ mod tests {
         assert!(parse_apps_output("\n\n").is_empty());
     }
 
+    #[test]
+    fn parses_icon_field_and_tolerates_broken_icon_data() {
+        // 4×4 BGRA 图标（stride = 16），第 0 个像素 BGRA=(10,20,30,255) → RGBA=(30,20,10,255)
+        let mut bgra = vec![0u8; 16 * 4];
+        bgra[0] = 10;
+        bgra[1] = 20;
+        bgra[2] = 30;
+        bgra[3] = 255;
+        for px in bgra.chunks_exact_mut(4).skip(1) {
+            px[3] = 255;
+        }
+        use base64::Engine as _;
+        let icon_b64 = base64::engine::general_purpose::STANDARD.encode(&bgra);
+        let good_line = format!(
+            "{}\t{}\t4,4,16,{icon_b64}",
+            b64("带图标软件"),
+            b64(r"D:\Apps\WithIcon\app.exe")
+        );
+        let bad_icon_line = format!(
+            "{}\t{}\t4,4,16,!!!not-base64!!!",
+            b64("坏图标软件"),
+            b64(r"D:\Apps\BadIcon\app.exe")
+        );
+        let no_icon_line = format!(
+            "{}\t{}\t",
+            b64("无图标软件"),
+            b64(r"D:\Apps\NoIcon\app.exe")
+        );
+        let apps = parse_apps_output(&[good_line, bad_icon_line, no_icon_line].join("\n"));
+        assert_eq!(apps.len(), 3, "图标损坏不应丢弃软件条目");
+
+        let with_icon = apps.iter().find(|a| a.name == "带图标软件").expect("存在");
+        let icon = with_icon.icon.as_ref().expect("应解析出图标");
+        assert_eq!((icon.width, icon.height), (4, 4));
+        let pixels = icon.decode().expect("图标数据有效");
+        assert_eq!(&pixels[..4], &[30, 20, 10, 255]);
+
+        assert!(apps
+            .iter()
+            .find(|a| a.name == "坏图标软件")
+            .expect("存在")
+            .icon
+            .is_none());
+        assert!(apps
+            .iter()
+            .find(|a| a.name == "无图标软件")
+            .expect("存在")
+            .icon
+            .is_none());
+    }
+
     #[cfg(windows)]
     #[test]
     fn scans_real_installed_apps_when_available() {
         match list_installed_apps() {
             Ok(apps) => {
                 let mut seen = std::collections::BTreeSet::new();
+                let mut with_icon = 0usize;
                 for app in &apps {
                     assert!(!app.name.trim().is_empty());
                     assert!(app.path.is_file(), "路径应真实存在：{}", app.path.display());
@@ -223,9 +328,16 @@ mod tests {
                         "exe 路径不应重复：{}",
                         app.path.display()
                     );
+                    if let Some(icon) = &app.icon {
+                        assert!(icon.is_valid(), "图标数据应有效：{}", app.path.display());
+                        with_icon += 1;
+                    }
                 }
                 assert!(apps.len() <= MAX_APPS);
-                eprintln!("扫描到 {} 个已安装软件", apps.len());
+                eprintln!(
+                    "扫描到 {} 个已安装软件（其中 {with_icon} 个带图标）",
+                    apps.len()
+                );
             }
             // 极少数精简系统没有 PowerShell / COM：不因环境差异让测试失败
             Err(InstalledError::Spawn(_)) | Err(InstalledError::Unsupported) => {}
