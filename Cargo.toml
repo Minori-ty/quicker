@@ -27,7 +27,7 @@ directories = "6"
 # 全局鼠标轮询：检测「长按右键」与光标位置，无需 unsafe 或钩子回调
 device_query = "4"
 # DeepSeek（OpenAI 兼容）HTTP 客户端：Windows 下走系统 schannel，无需 cmake
-ureq = { version = "3.6", default-features = false, features = ["native-tls", "json"] }
+ureq = { version = "3.6", default-features = false, features = ["native-tls", "json", "multipart"] }
 # 原生文件选择对话框（导出 / 导入配置）
 rfd = "0.18"
 # 用系统默认程序打开文件、目录与网址

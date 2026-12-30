@@ -5,8 +5,132 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use serde_json::Value;
+
+use crate::error::PluginError;
 use crate::model::Action;
 use crate::plugin::{ExecContext, PluginRegistry};
+
+/// 把步骤参数里字符串中的 `{{prev}}`（上一步输出）与 `{{stepN}}`（第 N 步输出，1 起始）
+/// 替换为对应步骤成功时的输出文本；引用的步骤失败 / 未执行 / 未知占位符分别替换为空串 / 原样保留。
+///
+/// # Examples
+///
+/// ```
+/// use quicker_panel::executor::resolve_templates;
+/// use serde_json::json;
+///
+/// let outputs = vec![Some("https://envs.sh/abc.png".to_owned())];
+/// let resolved = resolve_templates(
+///     &json!({
+///         "target": "https://lens.google.com/uploadbyurl?url={{prev|urlencode}}&hl=zh-CN",
+///         "raw": "{{step1}}",
+///         "n": 3
+///     }),
+///     &outputs,
+/// );
+/// assert_eq!(
+///     resolved["target"],
+///     "https://lens.google.com/uploadbyurl?url=https%3A%2F%2Fenvs.sh%2Fabc.png&hl=zh-CN"
+/// );
+/// assert_eq!(resolved["raw"], "https://envs.sh/abc.png");
+/// assert_eq!(resolved["n"], 3);
+/// ```
+#[must_use]
+pub fn resolve_templates(value: &Value, outputs: &[Option<String>]) -> Value {
+    match value {
+        Value::String(text) => Value::String(substitute_string(text, outputs)),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|v| resolve_templates(v, outputs))
+                .collect(),
+        ),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), resolve_templates(v, outputs)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+enum TemplateRef {
+    Prev,
+    Step(usize),
+}
+
+fn substitute_string(text: &str, outputs: &[Option<String>]) -> String {
+    if !text.contains("{{") {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("{{") {
+        let after = &rest[start + 2..];
+        let Some(end_rel) = after.find("}}") else {
+            out.push_str(rest);
+            return out;
+        };
+        let placeholder_end = start + 2 + end_rel + 2;
+        let raw_key = after[..end_rel].trim();
+        // 支持 `{{prev}}` / `{{stepN}}`，以及加 `|urlencode`（或 `|url`）对值做 URL 查询参数编码
+        let (name, filter_known, url_encode) = match raw_key.split_once('|') {
+            Some((k, f)) => {
+                let f = f.trim();
+                let ok = f.eq_ignore_ascii_case("urlencode") || f.eq_ignore_ascii_case("url");
+                (k.trim(), ok, ok)
+            }
+            None => (raw_key, true, false),
+        };
+        let target = if !filter_known {
+            None
+        } else if name.eq_ignore_ascii_case("prev") {
+            Some(TemplateRef::Prev)
+        } else {
+            name.strip_prefix("step")
+                .or_else(|| name.strip_prefix("STEP"))
+                .and_then(|s| s.parse::<usize>().ok())
+                .filter(|n| *n >= 1)
+                .map(TemplateRef::Step)
+        };
+        match target {
+            Some(target) => {
+                out.push_str(&rest[..start]);
+                let value = match target {
+                    TemplateRef::Prev => outputs.last().and_then(|o| o.as_deref()),
+                    TemplateRef::Step(n) => outputs.get(n - 1).and_then(|o| o.as_deref()),
+                };
+                if let Some(v) = value {
+                    if url_encode {
+                        out.push_str(&percent_encode(v));
+                    } else {
+                        out.push_str(v);
+                    }
+                }
+            }
+            // 未知占位符 / 过滤器：原样保留
+            None => out.push_str(&rest[..placeholder_end]),
+        }
+        rest = &rest[placeholder_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// 对模板值做 URL 查询参数编码（保留 RFC 3986 非保留字符，其余按 UTF-8 字节转 `%XX`）。
+fn percent_encode(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() * 2);
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push_str(&format!("{byte:02X}"));
+        }
+    }
+    out
+}
 
 /// 单个步骤的执行结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,8 +139,19 @@ pub enum StepStatus {
     Ok(String),
     /// 失败，附带错误说明。
     Failed(String),
+    /// 用户在步骤执行过程中主动取消（[`PluginError::Cancelled`]）。
+    Cancelled,
     /// 因取消或前面出现中止性失败而未执行。
     Skipped,
+}
+
+/// 取消时的统一错误说明（见 [`RunReport::is_cancelled`]）。
+const CANCELLED_ERROR: &str = "已取消";
+
+/// 步骤失败的内部归类：区分普通失败与主动取消。
+enum StepFailure {
+    Failed(String),
+    Cancelled,
 }
 
 /// 单个步骤的执行报告。
@@ -87,19 +222,45 @@ impl RunReport {
         }
         format!("「{}」执行未完成", self.action_name)
     }
+
+    /// 本次执行是否因取消而中止（取消标志置位，或某步骤返回 [`PluginError::Cancelled`]）。
+    ///
+    /// 取消与失败不同：界面层可以据此不弹错误提示、不把面板重新带回前台。
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::atomic::AtomicBool;
+    /// use quicker_panel::executor::run_action;
+    /// use quicker_panel::model::{Accent, Action, IconId};
+    /// use quicker_panel::plugin::PluginRegistry;
+    ///
+    /// let action = Action::new(&[], "空动作", IconId::Bolt, Accent::Sky, vec![]);
+    /// let registry = PluginRegistry::with_builtins();
+    /// let report = run_action(&action, &registry, &AtomicBool::new(false));
+    /// assert!(!report.is_cancelled());
+    /// ```
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        !self.ok && self.error.as_deref() == Some(CANCELLED_ERROR)
+    }
 }
 
 /// 执行一个动作的全部步骤。
 ///
 /// 行为约定：
 /// - 每步开始前先等待 `step.delay_ms`（可被取消打断）；
+/// - 步骤参数中的 `{{prev}}` / `{{stepN}}` 会替换成先前步骤成功时的输出文本；
 /// - 步骤失败且 `continue_on_error == false` 时立即中止，后续步骤标记为 [`StepStatus::Skipped`]；
+/// - 插件返回 [`PluginError::Cancelled`] 时该步骤标记为 [`StepStatus::Cancelled`]、后续步骤标记为 `Skipped`，
+///   `error` 为 `Some("已取消")`（此时 [`RunReport::is_cancelled`] 为 `true`），不受 `continue_on_error` 影响；
 /// - 取消标志置位后不再执行后续步骤，剩余步骤标记为 `Skipped`，`error` 为 `Some("已取消")`。
 #[must_use]
 pub fn run_action(action: &Action, registry: &PluginRegistry, cancel: &AtomicBool) -> RunReport {
     let started = Instant::now();
     let ctx = ExecContext::new(cancel);
     let mut reports: Vec<StepReport> = Vec::with_capacity(action.steps.len());
+    let mut outputs: Vec<Option<String>> = Vec::with_capacity(action.steps.len());
     let mut error: Option<String> = None;
     let mut aborted = false;
 
@@ -111,40 +272,62 @@ pub fn run_action(action: &Action, registry: &PluginRegistry, cancel: &AtomicBoo
 
         if aborted || cancel.load(Ordering::Relaxed) {
             reports.push(skipped(index, &step.plugin, plugin_name, step.delay_ms));
+            outputs.push(None);
             if !aborted {
-                error.get_or_insert_with(|| "已取消".to_owned());
+                error.get_or_insert_with(|| CANCELLED_ERROR.to_owned());
             }
             continue;
         }
 
         if step.delay_ms > 0 && !ctx.sleep_interruptible(step.delay_ms) {
             reports.push(skipped(index, &step.plugin, plugin_name, step.delay_ms));
-            error.get_or_insert_with(|| "已取消".to_owned());
+            outputs.push(None);
+            error.get_or_insert_with(|| CANCELLED_ERROR.to_owned());
             continue;
         }
 
+        let params = resolve_templates(&step.params, &outputs);
         let outcome = match &plugin {
-            None => Err(format!(
+            None => Err(StepFailure::Failed(format!(
                 "插件 `{}` 不存在，可能对应的外部插件清单已被移除",
                 step.plugin
-            )),
-            Some(plugin) => match plugin.validate(&step.params) {
-                Err(e) => Err(e.to_string()),
-                Ok(()) => plugin
-                    .execute(&step.params, &ctx)
-                    .map_err(|e| e.to_string()),
+            ))),
+            Some(plugin) => match plugin.validate(&params) {
+                Err(PluginError::Cancelled) => Err(StepFailure::Cancelled),
+                Err(e) => Err(StepFailure::Failed(e.to_string())),
+                Ok(()) => match plugin.execute(&params, &ctx) {
+                    Ok(message) => Ok(message),
+                    Err(PluginError::Cancelled) => Err(StepFailure::Cancelled),
+                    Err(e) => Err(StepFailure::Failed(e.to_string())),
+                },
             },
         };
 
         match outcome {
-            Ok(message) => reports.push(StepReport {
-                index,
-                plugin: step.plugin.clone(),
-                plugin_name,
-                delay_ms: step.delay_ms,
-                status: StepStatus::Ok(message),
-            }),
-            Err(message) => {
+            Ok(message) => {
+                outputs.push(Some(message.clone()));
+                reports.push(StepReport {
+                    index,
+                    plugin: step.plugin.clone(),
+                    plugin_name,
+                    delay_ms: step.delay_ms,
+                    status: StepStatus::Ok(message),
+                });
+            }
+            Err(StepFailure::Cancelled) => {
+                outputs.push(None);
+                reports.push(StepReport {
+                    index,
+                    plugin: step.plugin.clone(),
+                    plugin_name,
+                    delay_ms: step.delay_ms,
+                    status: StepStatus::Cancelled,
+                });
+                error.get_or_insert_with(|| CANCELLED_ERROR.to_owned());
+                aborted = true;
+            }
+            Err(StepFailure::Failed(message)) => {
+                outputs.push(None);
                 let abort = !step.continue_on_error;
                 let failure = format!("第 {} 步失败：{message}", index + 1);
                 reports.push(StepReport {
@@ -222,6 +405,26 @@ mod tests {
                 log.push(tag.clone());
             }
             Ok(format!("ok:{tag}"))
+        }
+    }
+
+    struct Canceller;
+
+    impl ActionPlugin for Canceller {
+        fn id(&self) -> &str {
+            "cancel"
+        }
+        fn name(&self) -> &str {
+            "退出选择"
+        }
+        fn description(&self) -> &str {
+            "总是返回已取消"
+        }
+        fn params(&self) -> Vec<ParamSpec> {
+            Vec::new()
+        }
+        fn execute(&self, _params: &Value, _ctx: &ExecContext<'_>) -> Result<String, PluginError> {
+            Err(PluginError::Cancelled)
         }
     }
 
@@ -343,10 +546,40 @@ mod tests {
         let cancel = AtomicBool::new(true);
         let report = run_action(&action, &registry, &cancel);
         assert!(!report.ok);
+        assert!(report.is_cancelled());
         assert_eq!(report.error.as_deref(), Some("已取消"));
         assert!(report.steps.iter().all(|s| s.status == StepStatus::Skipped));
         assert!(log.lock().expect("锁").is_empty());
         assert_eq!(report.summary(), "「被取消」已取消");
+    }
+
+    #[test]
+    fn plugin_cancellation_aborts_with_cancelled_status() {
+        let (mut registry, log) = registry();
+        registry.register(Arc::new(Canceller));
+        let mut cancel_step = step("cancel", json!({}));
+        // 取消不同于失败：即使勾了「失败仍继续」也立即中止
+        cancel_step.continue_on_error = true;
+        let action = Action::new(
+            &[],
+            "用户取消",
+            IconId::Bolt,
+            Accent::Green,
+            vec![
+                step("rec", json!({"tag": "first"})),
+                cancel_step,
+                step("rec", json!({"tag": "never"})),
+            ],
+        );
+        let cancel = AtomicBool::new(false);
+        let report = run_action(&action, &registry, &cancel);
+        assert!(!report.ok);
+        assert!(report.is_cancelled());
+        assert_eq!(report.error.as_deref(), Some("已取消"));
+        assert_eq!(report.steps[1].status, StepStatus::Cancelled);
+        assert_eq!(report.steps[2].status, StepStatus::Skipped);
+        assert_eq!(*log.lock().expect("锁"), vec!["first"]);
+        assert_eq!(report.summary(), "「用户取消」已取消");
     }
 
     #[test]
@@ -424,6 +657,54 @@ mod tests {
         assert_eq!(report.error.as_deref(), Some("已取消"));
         assert_eq!(report.steps[0].status, StepStatus::Skipped);
         assert!(start.elapsed().as_millis() < 1_000, "取消应及时生效");
+    }
+
+    #[test]
+    fn step_outputs_fill_prev_and_step_templates() {
+        let (registry, log) = registry();
+        let action = Action::new(
+            &[],
+            "模板替换",
+            IconId::Bolt,
+            Accent::Green,
+            vec![
+                step("rec", json!({"tag": "abc"})),
+                step("rec", json!({"tag": "x-{{prev}}-{{step1}}"})),
+                step("rec", json!({"tag": "{{step2}}|{{step9}}|{{unknown}}"})),
+                step("rec", json!({"tag": "{{prev|urlencode}}"})),
+            ],
+        );
+        let cancel = AtomicBool::new(false);
+        let report = run_action(&action, &registry, &cancel);
+        assert!(report.ok, "{report:?}");
+        assert_eq!(
+            *log.lock().expect("锁"),
+            vec![
+                "abc".to_owned(),
+                "x-ok:abc-ok:abc".to_owned(),
+                "ok:x-ok:abc-ok:abc||{{unknown}}".to_owned(),
+                // prev = 第 3 步输出 "ok:ok:x-ok:abc-ok:abc||{{unknown}}" 经过 URL 编码
+                "ok%3Aok%3Ax-ok%3Aabc-ok%3Aabc%7C%7C%7B%7Bunknown%7D%7D".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn failed_step_output_yields_empty_template() {
+        let (registry, log) = registry();
+        let mut bomb = step("bomb", json!({}));
+        bomb.continue_on_error = true;
+        let action = Action::new(
+            &[],
+            "失败后继续",
+            IconId::Bolt,
+            Accent::Green,
+            vec![bomb, step("rec", json!({"tag": "v={{prev}}!"}))],
+        );
+        let cancel = AtomicBool::new(false);
+        let report = run_action(&action, &registry, &cancel);
+        assert!(!report.ok);
+        assert_eq!(*log.lock().expect("锁"), vec!["v=!".to_owned()]);
     }
 
     #[test]

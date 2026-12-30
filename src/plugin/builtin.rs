@@ -3,10 +3,10 @@
 //! 每个插件都是零大小（或仅含静态描述）的普通结构体，编译进主程序，
 //! 不需要运行时动态库；需要扩展时优先写外部清单插件（见 [`super::external`]）。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
@@ -24,6 +24,8 @@ pub fn builtin_plugins() -> Vec<Arc<dyn ActionPlugin>> {
         Arc::new(ShellPlugin),
         Arc::new(WaitPlugin),
         Arc::new(HttpPlugin),
+        Arc::new(ScreenshotPlugin),
+        Arc::new(UploadPlugin),
     ]
 }
 
@@ -564,6 +566,420 @@ impl ActionPlugin for HttpPlugin {
     }
 }
 
+// ---------------------------------------------------------------------------
+// screenshot
+// ---------------------------------------------------------------------------
+
+/// 框选截图的超时时间：用户最多可在框选遮罩上停留 3 分钟。
+const SHOT_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// 框选截图脚本：在虚拟桌面全屏显示预先截好的画面并压暗，拖动鼠标框选后从原图裁剪保存 PNG。
+///
+/// 注意：脚本开头把进程设为 Per-Monitor V2 DPI 感知，否则 PowerShell 在 150% 缩放的屏幕上
+/// 只能拿到被虚拟化后的逻辑分辨率（截图会模糊、坐标对不上）。
+const SHOT_SCRIPT: &str = r#"
+$ErrorActionPreference = 'Stop'
+try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
+trap {
+    Write-Output ("SCRIPT_ERROR: " + $_.Exception.Message + " (line " + $_.InvocationInfo.ScriptLineNumber + ")")
+    exit 1
+}
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class DpiHelper {
+    [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+    [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+}
+"@
+try {
+    if (-not [DpiHelper]::SetProcessDpiAwarenessContext([IntPtr](-4))) { [DpiHelper]::SetProcessDPIAware() | Out-Null }
+} catch {
+    try { [DpiHelper]::SetProcessDPIAware() | Out-Null } catch { }
+}
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+$outPath = $env:QUICKER_SHOT_PATH
+if ([string]::IsNullOrWhiteSpace($outPath)) { [Console]::Error.WriteLine('missing QUICKER_SHOT_PATH'); exit 1 }
+$vs = [System.Windows.Forms.SystemInformation]::VirtualScreen
+$full = New-Object System.Drawing.Bitmap $vs.Width, $vs.Height
+$g = [System.Drawing.Graphics]::FromImage($full)
+$g.CopyFromScreen($vs.Left, $vs.Top, 0, 0, $full.Size, [System.Drawing.CopyPixelOperation]::SourceCopy)
+$g.Dispose()
+$dim = New-Object System.Drawing.Bitmap $vs.Width, $vs.Height
+$dg = [System.Drawing.Graphics]::FromImage($dim)
+$dg.DrawImage($full, (New-Object System.Drawing.Rectangle 0, 0, $vs.Width, $vs.Height), 0, 0, $vs.Width, $vs.Height, [System.Drawing.GraphicsUnit]::Pixel)
+$brush = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(150, 0, 0, 0))
+$dg.FillRectangle($brush, 0, 0, $vs.Width, $vs.Height)
+$brush.Dispose()
+$dg.Dispose()
+
+$form = New-Object System.Windows.Forms.Form
+$form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
+$form.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
+$form.Bounds = $vs
+$form.TopMost = $true
+$form.ShowInTaskbar = $false
+$form.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::None
+$form.KeyPreview = $true
+$form.Cursor = [System.Windows.Forms.Cursors]::Cross
+$form.BackColor = [System.Drawing.Color]::Black
+
+$state = @{ selecting = $false; x0 = 0; y0 = 0; x1 = 0; y1 = 0; done = $false; cancel = $false }
+
+$form.add_Paint({
+    param($s, $e)
+    $gr = $e.Graphics
+    $gr.DrawImage($dim, (New-Object System.Drawing.Rectangle 0, 0, $vs.Width, $vs.Height), 0, 0, $vs.Width, $vs.Height, [System.Drawing.GraphicsUnit]::Pixel)
+    $st = $state
+    if ($st.selecting -or $st.done) {
+        $x = [Math]::Min($st.x0, $st.x1); $y = [Math]::Min($st.y0, $st.y1)
+        $w = [Math]::Abs($st.x1 - $st.x0); $h = [Math]::Abs($st.y1 - $st.y0)
+        if ($w -gt 0 -and $h -gt 0) {
+            $rect = New-Object System.Drawing.Rectangle $x, $y, $w, $h
+            $gr.DrawImage($full, $rect, $rect, [System.Drawing.GraphicsUnit]::Pixel)
+            $pen = New-Object System.Drawing.Pen ([System.Drawing.Color]::FromArgb(255, 34, 197, 94)), 2
+            $gr.DrawRectangle($pen, $x, $y, $w, $h)
+            $pen.Dispose()
+            $font = New-Object System.Drawing.Font('Segoe UI', 10)
+            $text = "$w x $h"
+            $sz = $gr.MeasureString($text, $font)
+            $lx = $x + 4; $ly = $y - $sz.Height - 4; if ($ly -lt 0) { $ly = $y + 4 }
+            $bg = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(210, 15, 23, 42))
+            $gr.FillRectangle($bg, $lx, $ly, $sz.Width + 8, $sz.Height + 2)
+            $fg = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::White)
+            $gr.DrawString($text, $font, $fg, $lx + 4, $ly + 1)
+            $bg.Dispose(); $fg.Dispose(); $font.Dispose()
+        }
+    }
+})
+
+$form.add_MouseDown({
+    param($s, $e)
+    if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Right) { $state.cancel = $true; $form.Close(); return }
+    if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left) {
+        $state.selecting = $true; $state.done = $false
+        $state.x0 = $e.X; $state.y0 = $e.Y; $state.x1 = $e.X; $state.y1 = $e.Y
+        $form.Invalidate()
+    }
+})
+$form.add_MouseMove({
+    param($s, $e)
+    if ($state.selecting) { $state.x1 = $e.X; $state.y1 = $e.Y; $form.Invalidate() }
+})
+$form.add_MouseUp({
+    param($s, $e)
+    if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left -and $state.selecting) {
+        $state.selecting = $false
+        $state.x1 = $e.X; $state.y1 = $e.Y
+        $w = [Math]::Abs($state.x1 - $state.x0); $h = [Math]::Abs($state.y1 - $state.y0)
+        if ($w -lt 2 -or $h -lt 2) { $state.done = $false; $form.Invalidate(); return }
+        $state.done = $true
+        $form.Close()
+    }
+})
+$form.add_KeyDown({
+    param($s, $e)
+    if ($e.KeyCode -eq [System.Windows.Forms.Keys]::Escape) { $state.cancel = $true; $form.Close() }
+})
+$form.add_Shown({
+    param($s, $e)
+    # 强制把遮罩窗口带到最前并取得键盘焦点（否则 Esc 会发给之前的窗口）
+    try {
+        $handle = $form.Handle
+        $fg = [DpiHelper]::GetForegroundWindow()
+        $fgPid = 0
+        $fgThread = [DpiHelper]::GetWindowThreadProcessId($fg, [ref]$fgPid)
+        $curThread = [DpiHelper]::GetCurrentThreadId()
+        if ($fgThread -ne 0 -and $fgThread -ne $curThread) { [DpiHelper]::AttachThreadInput($curThread, $fgThread, $true) | Out-Null }
+        [DpiHelper]::ShowWindow($handle, 5) | Out-Null
+        [DpiHelper]::SetForegroundWindow($handle) | Out-Null
+        $form.Activate()
+        if ($fgThread -ne 0 -and $fgThread -ne $curThread) { [DpiHelper]::AttachThreadInput($curThread, $fgThread, $false) | Out-Null }
+    } catch { }
+})
+
+[void]$form.ShowDialog()
+$form.Dispose()
+if ($state.cancel -or -not $state.done) {
+    $full.Dispose(); $dim.Dispose()
+    [Console]::Error.WriteLine('cancelled')
+    exit 2
+}
+$x = [Math]::Min($state.x0, $state.x1); $y = [Math]::Min($state.y0, $state.y1)
+$w = [Math]::Abs($state.x1 - $state.x0); $h = [Math]::Abs($state.y1 - $state.y0)
+$x = [Math]::Max(0, [Math]::Min($x, $vs.Width - 1)); $y = [Math]::Max(0, [Math]::Min($y, $vs.Height - 1))
+if ($x + $w -gt $vs.Width) { $w = $vs.Width - $x }
+if ($y + $h -gt $vs.Height) { $h = $vs.Height - $y }
+$rect = New-Object System.Drawing.Rectangle $x, $y, $w, $h
+$crop = $full.Clone($rect, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+$crop.Save($outPath, [System.Drawing.Imaging.ImageFormat]::Png)
+$crop.Dispose()
+$full.Dispose()
+$dim.Dispose()
+Write-Output ("OK " + $w + " " + $h)
+exit 0
+"#;
+
+/// 框选截图：弹出全屏遮罩让用户拖拽选择屏幕区域，保存为 PNG 并返回文件路径。
+pub struct ScreenshotPlugin;
+
+impl ActionPlugin for ScreenshotPlugin {
+    fn id(&self) -> &str {
+        "screenshot"
+    }
+
+    fn name(&self) -> &str {
+        "框选截图"
+    }
+
+    fn description(&self) -> &str {
+        "弹出全屏框选遮罩，拖动鼠标选择屏幕区域（Esc / 右键取消），保存为 PNG 并输出图片文件路径"
+    }
+
+    fn params(&self) -> Vec<ParamSpec> {
+        vec![ParamSpec::new("output_dir", "保存目录", ParamKind::Path)
+            .placeholder("留空使用系统临时目录")
+            .help("截图 PNG 的保存目录；留空保存到系统临时目录，不存在会自动创建")]
+    }
+
+    fn execute(&self, params: &Value, _ctx: &ExecContext<'_>) -> Result<String, PluginError> {
+        let raw_dir = param_str(params, "output_dir");
+        let dir = if raw_dir.is_empty() {
+            std::env::temp_dir()
+        } else {
+            let dir = PathBuf::from(&raw_dir);
+            if !dir.exists() {
+                std::fs::create_dir_all(&dir).map_err(|e| {
+                    PluginError::Execution(format!("创建截图保存目录失败（{raw_dir}）：{e}"))
+                })?;
+            }
+            if !dir.is_dir() {
+                return Err(PluginError::Execution(format!(
+                    "截图保存路径不是目录：{raw_dir}"
+                )));
+            }
+            dir
+        };
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = dir.join(format!("quicker-shot-{stamp}.png"));
+        let output = crate::ps::run_script(
+            SHOT_SCRIPT,
+            &[("QUICKER_SHOT_PATH", path.as_os_str())],
+            SHOT_TIMEOUT,
+        )
+        .map_err(|e| match e {
+            crate::ps::PsError::Unsupported => {
+                PluginError::Execution("当前系统不支持框选截图".to_owned())
+            }
+            crate::ps::PsError::Timeout => {
+                PluginError::Execution("截图超时：未在 3 分钟内完成框选".to_owned())
+            }
+            crate::ps::PsError::Spawn(io_err) => {
+                PluginError::Execution(format!("启动截图进程失败：{io_err}"))
+            }
+        })?;
+        if !output.success {
+            let stderr = output.stderr.trim();
+            if output.exit_code == Some(2) || stderr.contains("cancelled") {
+                return Err(PluginError::Cancelled);
+            }
+            // 脚本自己捕获的异常写在 stdout 的 SCRIPT_ERROR: 行里（比 PowerShell 默认错误输出更可靠）
+            let script_error = output
+                .stdout
+                .lines()
+                .map(str::trim)
+                .find_map(|line| line.strip_prefix("SCRIPT_ERROR:"))
+                .map(|msg| msg.trim().to_owned());
+            let reason = script_error
+                .or_else(|| first_non_empty_line(stderr))
+                .or_else(|| first_non_empty_line(&output.stdout))
+                .unwrap_or_else(|| format!("退出码 {:?}", output.exit_code));
+            return Err(PluginError::Execution(format!("截图失败：{reason}")));
+        }
+        let meta = std::fs::metadata(&path)
+            .map_err(|e| PluginError::Execution(format!("截图失败：未生成图片文件（{e}）")))?;
+        if meta.len() == 0 {
+            return Err(PluginError::Execution("截图失败：图片文件为空".to_owned()));
+        }
+        log::info!("框选截图已保存：{}（{} 字节）", path.display(), meta.len());
+        Ok(path.display().to_string())
+    }
+
+    fn origin(&self) -> PluginOrigin {
+        PluginOrigin::Builtin
+    }
+}
+
+// ---------------------------------------------------------------------------
+// upload
+// ---------------------------------------------------------------------------
+
+/// 默认上传地址：envs.sh（0x0.st 兼容的临时文件托管，返回纯文本访问地址）。
+pub const DEFAULT_UPLOAD_ENDPOINT: &str = "https://envs.sh";
+
+/// 上传大小上限（字节）。
+pub const MAX_UPLOAD_BYTES: u64 = 32 * 1024 * 1024;
+
+/// 上传文件：把本地文件以 multipart/form-data 上传到 envs.sh（或自定义兼容接口），返回图片地址。
+pub struct UploadPlugin;
+
+fn guess_mime(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("bmp") => "image/bmp",
+        Some("txt") => "text/plain",
+        Some("json") => "application/json",
+        _ => "application/octet-stream",
+    }
+}
+
+/// 从上传接口返回的文本中提取第一行 http(s) 地址。
+fn extract_uploaded_url(text: &str) -> Option<String> {
+    text.lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("http://") || line.starts_with("https://"))
+        .map(str::to_owned)
+}
+
+impl ActionPlugin for UploadPlugin {
+    fn id(&self) -> &str {
+        "upload"
+    }
+
+    fn name(&self) -> &str {
+        "上传文件"
+    }
+
+    fn description(&self) -> &str {
+        "把本地文件以 multipart/form-data 上传到 envs.sh（或自定义兼容地址），输出返回的图片 URL"
+    }
+
+    fn params(&self) -> Vec<ParamSpec> {
+        vec![
+            ParamSpec::new("path", "文件路径", ParamKind::Path)
+                .required()
+                .placeholder("{{prev}}")
+                .help(
+                    "要上传的本地文件路径；可用 {{prev}} 引用上一步（例如框选截图）输出的文件路径",
+                ),
+            ParamSpec::new("endpoint", "上传地址", ParamKind::Url)
+                .placeholder(DEFAULT_UPLOAD_ENDPOINT)
+                .help("默认 https://envs.sh（0x0.st 兼容的接口，表单字段名 file）；留空使用默认值"),
+        ]
+    }
+
+    fn validate(&self, params: &Value) -> Result<(), PluginError> {
+        super::validate_against(&self.params(), params)?;
+        let endpoint = param_str(params, "endpoint");
+        if !(endpoint.is_empty()
+            || endpoint.starts_with("http://")
+            || endpoint.starts_with("https://"))
+        {
+            return Err(PluginError::InvalidParams(
+                "上传地址需以 http:// 或 https:// 开头".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn execute(&self, params: &Value, _ctx: &ExecContext<'_>) -> Result<String, PluginError> {
+        self.validate(params)?;
+        let path_text = param_str(params, "path");
+        let file_path = Path::new(&path_text);
+        if !file_path.is_file() {
+            return Err(PluginError::Execution(format!(
+                "找不到要上传的文件：{path_text}"
+            )));
+        }
+        let meta = std::fs::metadata(file_path)
+            .map_err(|e| PluginError::Execution(format!("读取文件信息失败（{path_text}）：{e}")))?;
+        if meta.len() == 0 {
+            return Err(PluginError::Execution("文件为空，无法上传".to_owned()));
+        }
+        if meta.len() > MAX_UPLOAD_BYTES {
+            return Err(PluginError::Execution(format!(
+                "文件过大（{} MB），上传上限 {} MB",
+                meta.len() / (1024 * 1024),
+                MAX_UPLOAD_BYTES / (1024 * 1024)
+            )));
+        }
+        let bytes = std::fs::read(file_path)
+            .map_err(|e| PluginError::Execution(format!("读取文件失败（{path_text}）：{e}")))?;
+        let file_name = file_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file.bin")
+            .to_owned();
+        let endpoint = {
+            let raw = param_str(params, "endpoint");
+            if raw.is_empty() {
+                DEFAULT_UPLOAD_ENDPOINT.to_owned()
+            } else {
+                raw
+            }
+        };
+
+        let part = ureq::unversioned::multipart::Part::bytes(&bytes)
+            .file_name(&file_name)
+            .mime_str(guess_mime(file_path))
+            .map_err(|e| PluginError::Execution(format!("构造上传请求失败：{e}")))?;
+        let form = ureq::unversioned::multipart::Form::new().part("file", part);
+        let agent = crate::net::build_agent(Duration::from_secs(60), false);
+        let response = agent
+            .post(&endpoint)
+            // 部分免费图床会拒绝空 User-Agent，这里显式带上
+            .header("User-Agent", "quicker-panel/0.1 (Windows)")
+            .send(form)
+            .map_err(|e| match e {
+                ureq::Error::Timeout(_) => {
+                    PluginError::Execution("上传超时（60 秒），请检查网络".to_owned())
+                }
+                other => PluginError::Execution(format!("上传请求失败：{other}")),
+            })?;
+        let status = response.status().as_u16();
+        let text = response
+            .into_body()
+            .read_to_string()
+            .map_err(|e| PluginError::Execution(format!("读取上传响应失败：{e}")))?;
+        if !(200..300).contains(&status) {
+            let snippet = first_non_empty_line(&text).unwrap_or_default();
+            return Err(PluginError::Execution(format!(
+                "上传失败 HTTP {status}：{snippet}"
+            )));
+        }
+        let url = extract_uploaded_url(&text).ok_or_else(|| {
+            PluginError::Execution(format!(
+                "上传接口没有返回图片地址：{}",
+                truncate_chars(text.trim(), 120)
+            ))
+        })?;
+        log::info!("已上传文件到 {endpoint} → {url}");
+        Ok(url)
+    }
+
+    fn origin(&self) -> PluginOrigin {
+        PluginOrigin::Builtin
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -595,9 +1011,17 @@ mod tests {
     }
 
     #[test]
-    fn builtin_registry_contains_all_five_plugins() {
+    fn builtin_registry_contains_all_builtin_plugins() {
         let registry = PluginRegistry::with_builtins();
-        for id in ["launch", "open", "shell", "wait", "http"] {
+        for id in [
+            "launch",
+            "open",
+            "shell",
+            "wait",
+            "http",
+            "screenshot",
+            "upload",
+        ] {
             let plugin = registry.get(id).unwrap_or_else(|| panic!("缺少插件 {id}"));
             assert!(!plugin.name().is_empty());
             assert!(!plugin.description().is_empty());
@@ -605,6 +1029,48 @@ mod tests {
             assert_eq!(plugin.origin(), PluginOrigin::Builtin);
         }
         assert!(registry.warnings().is_empty());
+    }
+
+    #[test]
+    fn upload_extracts_url_and_guesses_mime() {
+        assert_eq!(
+            extract_uploaded_url("https://envs.sh/AbCd1234.png\n"),
+            Some("https://envs.sh/AbCd1234.png".to_owned())
+        );
+        assert_eq!(
+            extract_uploaded_url("  warning\n  http://example.com/a.jpg \nmore"),
+            Some("http://example.com/a.jpg".to_owned())
+        );
+        assert_eq!(extract_uploaded_url("no link here"), None);
+        assert_eq!(extract_uploaded_url(""), None);
+        assert_eq!(guess_mime(Path::new("a.PNG")), "image/png");
+        assert_eq!(guess_mime(Path::new("a.jpeg")), "image/jpeg");
+        assert_eq!(guess_mime(Path::new("a.bin")), "application/octet-stream");
+    }
+
+    #[test]
+    fn upload_validates_endpoint_path_and_reports_missing_file() {
+        let cancel = AtomicBool::new(false);
+        let ctx = ctx_with(&cancel);
+        let plugin = UploadPlugin;
+        assert!(plugin.validate(&json!({})).is_err(), "path 必填");
+        assert!(plugin
+            .validate(&json!({"path": "{{prev}}", "endpoint": "https://envs.sh"}))
+            .is_ok());
+        assert!(plugin
+            .validate(&json!({"path": "a.png", "endpoint": "ftp://envs.sh"}))
+            .is_err());
+        let err = plugin
+            .execute(&json!({"path": "Z:\\no-such-file.png"}), &ctx)
+            .expect_err("文件不存在应报错");
+        assert!(err.to_string().contains("找不到要上传的文件"), "{err}");
+    }
+
+    #[test]
+    fn screenshot_plugin_accepts_optional_output_dir() {
+        let plugin = ScreenshotPlugin;
+        assert!(plugin.validate(&json!({})).is_ok());
+        assert!(plugin.validate(&json!({"output_dir": "D:\\shots"})).is_ok());
     }
 
     #[test]

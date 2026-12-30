@@ -55,7 +55,6 @@ pub fn run_script(
     envs: &[(&str, &OsStr)],
     timeout: Duration,
 ) -> Result<PsOutput, PsError> {
-    use std::io::Read as _;
     use std::os::windows::process::CommandExt as _;
 
     // 本程序是 GUI 进程（windows 子系统），直接启动控制台程序（powershell.exe）会弹出黑色终端窗口；
@@ -66,6 +65,7 @@ pub fn run_script(
     command.creation_flags(CREATE_NO_WINDOW);
     command.args([
         "-NoProfile",
+        "-Sta",
         "-NonInteractive",
         "-ExecutionPolicy",
         "Bypass",
@@ -87,27 +87,11 @@ pub fn run_script(
     // 子进程会因管道缓冲区写满而阻塞，双方互相等待直到超时。
     let stdout_reader = {
         let mut pipe = child.stdout.take();
-        std::thread::spawn(move || {
-            let mut buf = String::new();
-            if let Some(pipe) = pipe.as_mut() {
-                if let Err(e) = pipe.read_to_string(&mut buf) {
-                    log::debug!("读取 PowerShell 标准输出失败：{e}");
-                }
-            }
-            buf
-        })
+        std::thread::spawn(move || read_pipe(pipe.as_mut(), "标准输出"))
     };
     let stderr_reader = {
         let mut pipe = child.stderr.take();
-        std::thread::spawn(move || {
-            let mut buf = String::new();
-            if let Some(pipe) = pipe.as_mut() {
-                if let Err(e) = pipe.read_to_string(&mut buf) {
-                    log::debug!("读取 PowerShell 标准错误失败：{e}");
-                }
-            }
-            buf
-        })
+        std::thread::spawn(move || read_pipe(pipe.as_mut(), "标准错误"))
     };
 
     let started = Instant::now();
@@ -149,6 +133,29 @@ pub fn run_script(
         success: status.success(),
         exit_code: status.code(),
     })
+}
+
+/// 读取子进程管道为文本。
+///
+/// 脚本自身按 UTF-8 输出（脚本开头已设置 `[Console]::OutputEncoding`）；
+/// PowerShell 在中文系统上写出的默认错误信息可能是 GBK 等本地代码页，
+/// 此时退回有损解码而不是丢弃整段输出（否则错误原因会变成「退出码 1」）。
+#[cfg(windows)]
+fn read_pipe<R: std::io::Read>(pipe: Option<&mut R>, label: &str) -> String {
+    let Some(pipe) = pipe else {
+        return String::new();
+    };
+    let mut bytes = Vec::new();
+    if let Err(e) = pipe.read_to_end(&mut bytes) {
+        log::debug!("读取 PowerShell {label}失败：{e}");
+    }
+    match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(err) => {
+            log::debug!("PowerShell {label}不是合法 UTF-8，按有损方式解码");
+            String::from_utf8_lossy(err.as_bytes()).into_owned()
+        }
+    }
 }
 
 /// 非 Windows 平台没有 PowerShell，直接返回不支持。
@@ -196,5 +203,22 @@ mod tests {
         assert!(out.success, "{out:?}");
         assert!(out.stdout.contains("hi"), "{out:?}");
         assert_eq!(out.exit_code, Some(0));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn decodes_utf8_stdout_and_tolerates_invalid_stderr_bytes() {
+        // 脚本按要求显式使用 UTF-8 输出中文；stderr 写入非 UTF-8 字节也不应导致整段输出丢失。
+        let script = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+                      Write-Output '截图失败：测试'; \
+                      $bytes = [byte[]](0xC4, 0xE3, 0xBA, 0xC3); \
+                      [Console]::OpenStandardError().Write($bytes, 0, $bytes.Length)";
+        let out = run_script(script, &[], Duration::from_secs(10)).expect("应能运行");
+        assert!(out.success, "{out:?}");
+        assert!(out.stdout.contains("截图失败：测试"), "{out:?}");
+        assert!(
+            !out.stderr.is_empty(),
+            "非 UTF-8 的 stderr 应按有损方式保留内容：{out:?}"
+        );
     }
 }

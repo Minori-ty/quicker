@@ -284,13 +284,16 @@ impl Accent {
     }
 }
 
+/// 本程序固定使用的 DeepSeek 模型（DeepSeek-V4.1-Flash，价格低、速度快、支持 JSON Output）。
+pub const DEEPSEEK_MODEL: &str = "deepseek-flash";
+
 /// DeepSeek（OpenAI 兼容）接口配置；API Key 单独存放在 secrets 文件中，不在此结构里。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DeepSeekConfig {
     /// 服务基地址，不含 `/chat/completions` 后缀。
     pub base_url: String,
-    /// 模型名称。
+    /// 模型名称；保留字段以兼容旧配置，加载时会被统一规范为 [`DEEPSEEK_MODEL`]。
     pub model: String,
 }
 
@@ -298,7 +301,7 @@ impl Default for DeepSeekConfig {
     fn default() -> Self {
         Self {
             base_url: "https://api.deepseek.com".to_owned(),
-            model: "deepseek-chat".to_owned(),
+            model: DEEPSEEK_MODEL.to_owned(),
         }
     }
 }
@@ -362,10 +365,8 @@ impl Settings {
         if self.deepseek.base_url.is_empty() {
             self.deepseek.base_url = DeepSeekConfig::default().base_url;
         }
-        self.deepseek.model = self.deepseek.model.trim().to_owned();
-        if self.deepseek.model.is_empty() {
-            self.deepseek.model = DeepSeekConfig::default().model;
-        }
+        // 只使用 deepseek-flash：旧配置里的 deepseek-chat / deepseek-reasoner 等统一迁移为 flash
+        self.deepseek.model = DEEPSEEK_MODEL.to_owned();
     }
 }
 
@@ -1014,5 +1015,21 @@ mod tests {
             !exported.contains("columns"),
             "导出不再包含 columns：{exported}"
         );
+    }
+
+    #[test]
+    fn model_is_always_normalized_to_flash() {
+        assert_eq!(DeepSeekConfig::default().model, DEEPSEEK_MODEL);
+        assert_eq!(DEEPSEEK_MODEL, "deepseek-flash");
+        let legacy = r#"{"version":1,"settings":{"long_press_ms":300,"theme":"light","deepseek":{"base_url":"https://api.deepseek.com","model":"deepseek-reasoner"}},"actions":[]}"#;
+        let mut cfg: Config = serde_json::from_str(legacy).expect("旧配置可加载");
+        cfg.normalize();
+        assert_eq!(
+            cfg.settings.deepseek.model, "deepseek-flash",
+            "旧模型应自动迁移为 deepseek-flash"
+        );
+        cfg.settings.deepseek.model = "deepseek-chat".to_owned();
+        cfg.normalize();
+        assert_eq!(cfg.settings.deepseek.model, "deepseek-flash");
     }
 }

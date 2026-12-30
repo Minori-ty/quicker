@@ -55,6 +55,11 @@ pub enum PluginError {
     #[error("{0}")]
     Execution(String),
 
+    /// 用户在步骤执行过程中主动取消（例如框选截图时按 Esc / 右键）。
+    /// 执行引擎把它视为「已取消」而不是失败：后续步骤跳过，界面不弹错误提示。
+    #[error("已取消")]
+    Cancelled,
+
     /// 外部插件清单（manifest）内容不合法。
     #[error("插件清单无效：{0}")]
     InvalidManifest(String),

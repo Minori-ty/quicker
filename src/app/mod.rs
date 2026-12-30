@@ -62,6 +62,13 @@ pub enum AppEvent {
         /// 生成结果。
         result: Result<ActionDraft, AiError>,
     },
+    /// 编辑窗口「AI 修改」结束（结果直接替换编辑表单）。
+    ModifyAiDone {
+        /// 请求序号（用于丢弃过期结果）。
+        seq: u64,
+        /// 修改后的动作草稿。
+        result: Result<ActionDraft, AiError>,
+    },
     /// 动作执行结束。
     ExecDone {
         /// 执行报告。
@@ -432,6 +439,8 @@ impl QuickerApp {
         self.watcher.set_suppressed(true);
         self.watcher.set_outside_close(None);
         self.manager.form = Some(form);
+        self.manager.edit_ai_prompt.clear();
+        self.manager.edit_ai_state = manager::AiState::Idle;
         // 编辑窗口同样是普通窗口（不置顶、显示在任务栏）
         self.send_show_commands(pos, size, "编辑动作", egui::WindowLevel::Normal);
     }
@@ -614,6 +623,31 @@ impl QuickerApp {
             AppEvent::AiDone { seq, result } => {
                 self.manager.finish_ai(seq, result);
             }
+            AppEvent::ModifyAiDone { seq, result } => {
+                let waiting = matches!(
+                    self.manager.edit_ai_state,
+                    manager::AiState::Loading { seq: current } if current == seq
+                );
+                if !waiting {
+                    return;
+                }
+                match result {
+                    Ok(draft) => {
+                        let is_new = self.manager.form.as_ref().is_some_and(|f| f.is_new);
+                        self.manager.form =
+                            Some(manager::ActionForm::from_action(draft.action, is_new));
+                        self.manager.edit_ai_state = manager::AiState::Idle;
+                        self.set_toast(
+                            ToastKind::Success,
+                            "AI 已按你的要求修改动作内容，确认后点击保存修改".to_owned(),
+                            None,
+                        );
+                    }
+                    Err(e) => {
+                        self.manager.edit_ai_state = manager::AiState::Failed(e.to_string());
+                    }
+                }
+            }
             AppEvent::OutsideClick { x, y } => {
                 log::debug!("收到窗口外点击事件：({x},{y}) 模式={:?}", self.mode);
                 // 只有长按呼出的浮窗面板才响应「点击外部关闭」；管理窗口不自动关闭
@@ -663,6 +697,11 @@ impl QuickerApp {
                 self.exec_in_flight = self.exec_in_flight.saturating_sub(1);
                 if report.ok {
                     log::info!("动作执行成功：{}", report.summary());
+                    return;
+                }
+                if report.is_cancelled() {
+                    // 用户主动取消（例如框选截图时按 Esc / 右键）：安静结束，不弹错误、不把面板带回前台
+                    log::info!("动作已取消：{}", report.action_name);
                     return;
                 }
                 let summary = report.summary();

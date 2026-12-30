@@ -89,18 +89,54 @@ impl DeepSeekClient {
         if prompt.is_empty() {
             return Err(AiError::EmptyPrompt);
         }
-        if self.api_key.is_empty() {
-            return Err(AiError::MissingKey);
-        }
-
+        self.ensure_key()?;
         let body = build_request_body(&self.model, prompt, registry);
-        let agent = crate::net::build_agent(Duration::from_secs(90), false);
+        let content = self.request_content(&body)?;
+        parse_draft(&content, registry)
+    }
 
+    /// 根据修改要求改写现有动作，返回修改后的完整动作草稿。
+    ///
+    /// 结果会保留原动作的 `id` 与自定义软件图标（`icon_image`），可直接替换编辑表单内容后保存。
+    ///
+    /// # Errors
+    ///
+    /// - [`AiError::EmptyPrompt`]：修改要求为空；
+    /// - 其余错误同 [`Self::generate_action`]。
+    pub fn modify_action(
+        &self,
+        current: &Action,
+        instruction: &str,
+        registry: &PluginRegistry,
+    ) -> Result<ActionDraft, AiError> {
+        let instruction = instruction.trim();
+        if instruction.is_empty() {
+            return Err(AiError::EmptyPrompt);
+        }
+        self.ensure_key()?;
+        let body = build_modify_request_body(&self.model, current, instruction, registry);
+        let content = self.request_content(&body)?;
+        let mut draft = parse_draft(&content, registry)?;
+        preserve_modified_action(current, &mut draft.action);
+        Ok(draft)
+    }
+
+    fn ensure_key(&self) -> Result<(), AiError> {
+        if self.api_key.is_empty() {
+            Err(AiError::MissingKey)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// 发送 Chat Completions 请求并取出助手回复文本。
+    fn request_content(&self, body: &Value) -> Result<String, AiError> {
+        let agent = crate::net::build_agent(Duration::from_secs(90), false);
         let response = agent
             .post(&self.endpoint)
             .header("Authorization", &format!("Bearer {}", self.api_key))
             .header("Content-Type", "application/json")
-            .send_json(&body)
+            .send_json(body)
             .map_err(map_ureq_error)?;
 
         let status = response.status().as_u16();
@@ -115,8 +151,7 @@ impl DeepSeekClient {
 
         let value: Value = serde_json::from_str(&text)
             .map_err(|e| AiError::BadResponse(format!("响应不是合法 JSON：{e}")))?;
-        let content = parse_chat_response(&value)?;
-        parse_draft(&content, registry)
+        parse_chat_response(&value)
     }
 }
 
@@ -207,7 +242,8 @@ pub fn build_system_prompt(registry: &PluginRegistry) -> String {
 4. 启动常见系统程序：优先用 shell 执行 `start "" 程序名`（如 `start "" calc`、`start "" mspaint`），或用 launch 调用确定存在的系统路径（C:\Windows\System32\notepad.exe、C:\Windows\System32\mspaint.exe、C:\Windows\explorer.exe、C:\Windows\System32\calc.exe）。打开命令行窗口用 shell 的 `start "" cmd /k`。
 5. 打开网址、文件夹、文件用 open；有多个目标就拆成多个 open 步骤。
 6. 需要等待用 wait（ms）；逐条执行命令用 shell；不要生成破坏性命令（如 format、reg delete、shutdown、删除用户文件）。
-7. 只输出合法 JSON：不要注释、不要尾随逗号。
+7. 步骤输出可以在后续步骤的参数中用模板引用：`{{{{prev}}}}` 表示上一步的输出，`{{{{step1}}}}`、`{{{{step2}}}}` 表示第 N 步的输出；加 `|urlencode` 可把值做 URL 编码（例如 screenshot 输出图片路径 → upload 的 path 填 `{{{{prev}}}}` → open 的网址填 `https://lens.google.com/uploadbyurl?url={{{{prev|urlencode}}}}`）。
+8. 只输出合法 JSON：不要注释、不要尾随逗号。
 
 ## 示例
 用户需求：打开记事本并打开 B 站
@@ -215,12 +251,12 @@ pub fn build_system_prompt(registry: &PluginRegistry) -> String {
     )
 }
 
-/// 构造 Chat Completions 请求体。
+/// 构造「新建动作」的 Chat Completions 请求体。
 ///
-/// `deepseek-reasoner` 系列不支持 `response_format`，因此仅在普通对话模型上附带该字段。
+/// 当前只使用 `deepseek-flash`，它支持 JSON Output，因此始终附带 `response_format: json_object`。
 #[must_use]
 pub fn build_request_body(model: &str, prompt: &str, registry: &PluginRegistry) -> Value {
-    let mut body = json!({
+    json!({
         "model": model,
         "messages": [
             {"role": "system", "content": build_system_prompt(registry)},
@@ -228,14 +264,69 @@ pub fn build_request_body(model: &str, prompt: &str, registry: &PluginRegistry) 
         ],
         "temperature": 0.2,
         "stream": false,
-        "max_tokens": 1500,
-    });
-    if !model.to_ascii_lowercase().contains("reasoner") {
-        if let Some(obj) = body.as_object_mut() {
-            obj.insert("response_format".to_owned(), json!({"type": "json_object"}));
-        }
-    }
-    body
+        "max_tokens": 2000,
+        "response_format": {"type": "json_object"},
+    })
+}
+
+/// 构造「修改现有动作」的系统提示词：注入插件目录、修改规则与当前动作 JSON。
+///
+/// 当前动作会去掉 `icon_image`（base64 位图，体积大且与步骤无关），避免浪费 token。
+#[must_use]
+pub fn build_modify_system_prompt(current: &Action, registry: &PluginRegistry) -> String {
+    let mut shown = current.clone();
+    shown.icon_image = None;
+    let current_json = serde_json::to_string_pretty(&shown).unwrap_or_else(|_| "{}".to_owned());
+    let mut out = String::new();
+    out.push_str(
+        "你是一个 Windows 桌面快捷面板的动作修改助手。用户已经有一个组合动作，会给你一句修改要求；\
+         请根据要求修改这个动作，并输出修改后的**完整**动作 JSON。\n\n## 当前动作（JSON）\n",
+    );
+    out.push_str(&current_json);
+    out.push_str("\n\n## 可用插件目录\n");
+    out.push_str(&registry.prompt_catalog());
+    out.push_str(
+        "\n\n## 输出格式\n\
+         {\"action\":{\"name\":\"动作名称\",\"icon\":\"图标\",\"color\":\"颜色\",\
+         \"description\":\"一句话说明\",\"steps\":[{\"plugin\":\"插件id\",\"params\":{},\
+         \"delay_ms\":0,\"continue_on_error\":false}]},\"explanation\":\"用一句中文说明改了什么\"}\n\n\
+         ## 规则\n\
+         1. 必须输出修改后的完整动作（包含所有步骤），不能只输出变化的部分；未涉及的内容尽量保持原样。\n\
+         2. 可以修改名称、图标、强调色、说明，增删改步骤、调整参数 / 顺序 / delay_ms / continue_on_error。\n\
+         3. 只能使用上面列出的 plugin 与参数键，不得发明新插件或新参数；必填参数必须给出非空值。\n\
+         4. 所有路径用 Windows 绝对路径，JSON 字符串里的反斜杠写成双反斜杠。\n\
+         5. 步骤输出模板（如 {{prev}} 表示上一步输出、{{step1}} 表示第 1 步输出、{{prev|urlencode}} 表示 URL 编码后的上一步输出）如需保留请原样保留，不要改写写法。\n\
+         6. 不要生成破坏性命令（如 format、reg delete、shutdown、删除用户文件）。\n\
+         7. 只输出合法 JSON：不要注释、不要尾随逗号、不要 Markdown 代码块。",
+    );
+    out
+}
+
+/// 构造「修改现有动作」的 Chat Completions 请求体。
+#[must_use]
+pub fn build_modify_request_body(
+    model: &str,
+    current: &Action,
+    instruction: &str,
+    registry: &PluginRegistry,
+) -> Value {
+    json!({
+        "model": model,
+        "messages": [
+            {"role": "system", "content": build_modify_system_prompt(current, registry)},
+            {"role": "user", "content": format!("修改要求：{}\n请输出修改后的完整动作 JSON。", instruction.trim())},
+        ],
+        "temperature": 0.2,
+        "stream": false,
+        "max_tokens": 2400,
+        "response_format": {"type": "json_object"},
+    })
+}
+
+/// 修改结果保留原动作的 `id` 与自定义软件图标（AI 不感知也不应重写这些字段）。
+fn preserve_modified_action(current: &Action, modified: &mut Action) {
+    modified.id = current.id.clone();
+    modified.icon_image = current.icon_image.clone();
 }
 
 /// 从 Chat Completions 响应体中取出助手回复文本。
@@ -532,19 +623,84 @@ mod tests {
     }
 
     #[test]
-    fn request_body_has_messages_and_conditional_response_format() {
+    fn request_body_has_messages_and_json_response_format() {
         let reg = registry();
-        let body = build_request_body("deepseek-chat", "  打开记事本 ", &reg);
-        assert_eq!(body["model"], "deepseek-chat");
+        let body = build_request_body("deepseek-flash", "  打开记事本 ", &reg);
+        assert_eq!(body["model"], "deepseek-flash");
         assert_eq!(body["response_format"]["type"], "json_object");
         assert_eq!(body["messages"][0]["role"], "system");
         assert!(body["messages"][1]["content"]
             .as_str()
             .unwrap_or_default()
             .contains("打开记事本"));
+    }
 
-        let body = build_request_body("deepseek-reasoner", "x", &reg);
-        assert!(body.get("response_format").is_none());
+    #[test]
+    fn modify_prompt_includes_current_action_without_embedded_icon() {
+        let reg = registry();
+        let pixels: Vec<u8> = (0..64u8).collect();
+        let mut action = Action::new(
+            &[],
+            "打开记事本",
+            IconId::File,
+            Accent::Sky,
+            vec![Step::new(
+                "launch",
+                json!({"path": "C:\\Windows\\System32\\notepad.exe"}),
+            )],
+        );
+        action.icon_image = crate::model::IconImage::from_rgba(4, 4, &pixels);
+        let prompt = build_modify_system_prompt(&action, &reg);
+        assert!(prompt.contains("打开记事本"), "应包含当前动作名称");
+        assert!(prompt.contains("notepad.exe"), "应包含当前步骤参数");
+        assert!(prompt.contains("launch"));
+        assert!(prompt.contains("output") || prompt.contains("输出格式"));
+        assert!(
+            !prompt.contains(
+                &action
+                    .icon_image
+                    .as_ref()
+                    .map(|i| i.rgba.clone())
+                    .unwrap_or_default()
+            ),
+            "不应把 base64 位图塞进提示词"
+        );
+
+        let body =
+            build_modify_request_body("deepseek-flash", &action, "把等待时间改成 2 秒", &reg);
+        assert_eq!(body["response_format"]["type"], "json_object");
+        assert!(body["messages"][1]["content"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("把等待时间改成 2 秒"));
+    }
+
+    #[test]
+    fn preserve_modified_action_keeps_id_and_custom_icon() {
+        let pixels: Vec<u8> = (0..64u8).collect();
+        let mut current = Action::new(
+            &[],
+            "QQ",
+            IconId::Play,
+            Accent::Green,
+            vec![Step::new("launch", json!({"path": "D:\\a.exe"}))],
+        );
+        current.id = "a-original".to_owned();
+        current.icon_image = crate::model::IconImage::from_rgba(4, 4, &pixels);
+        let mut modified = Action::new(
+            &[],
+            "QQ + 等待",
+            IconId::Clock,
+            Accent::Sky,
+            vec![
+                Step::new("launch", json!({"path": "D:\\a.exe"})),
+                Step::new("wait", json!({"ms": 1000})),
+            ],
+        );
+        preserve_modified_action(&current, &mut modified);
+        assert_eq!(modified.id, "a-original");
+        assert_eq!(modified.icon_image, current.icon_image);
+        assert_eq!(modified.name, "QQ + 等待", "其余字段使用 AI 修改结果");
     }
 
     #[test]

@@ -133,6 +133,10 @@ pub struct ManagerUi {
     pub ai_prompt: String,
     /// AI 状态。
     pub ai_state: AiState,
+    /// 编辑窗口里「AI 修改」的输入要求。
+    pub edit_ai_prompt: String,
+    /// 编辑窗口里「AI 修改」的状态（成功时直接替换表单并回到 Idle）。
+    pub edit_ai_state: AiState,
     /// 已发出的最大 AI 请求序号。
     pub ai_seq: u64,
     /// 待确认的导入配置。
@@ -152,6 +156,8 @@ impl Default for ManagerUi {
             form: None,
             ai_prompt: String::new(),
             ai_state: AiState::Idle,
+            edit_ai_prompt: String::new(),
+            edit_ai_state: AiState::Idle,
             ai_seq: 0,
             confirm_import: None,
             show_key: false,
@@ -553,6 +559,54 @@ impl QuickerApp {
                 self.show_panel_again();
             }
         }
+        if intent.ai_modify {
+            self.start_editor_ai_modify();
+        }
+    }
+
+    /// 在后台线程调用 DeepSeek，根据当前编辑中的动作 + 修改要求生成修改后的完整动作。
+    fn start_editor_ai_modify(&mut self) {
+        let Some(form) = self.manager.form.as_ref() else {
+            return;
+        };
+        let current = form.action.clone();
+        let instruction = self.manager.edit_ai_prompt.trim().to_owned();
+        if instruction.is_empty() {
+            self.manager.edit_ai_state =
+                AiState::Failed("请先描述想让 AI 怎么修改这个动作".to_owned());
+            return;
+        }
+        let client = match crate::ai::DeepSeekClient::from_config(
+            &self.config.settings.deepseek,
+            &self.secrets,
+        ) {
+            Ok(client) => client,
+            Err(e) => {
+                self.manager.edit_ai_state = AiState::Failed(e.to_string());
+                return;
+            }
+        };
+        self.manager.ai_seq = self.manager.ai_seq.wrapping_add(1);
+        let seq = self.manager.ai_seq;
+        self.manager.edit_ai_state = AiState::Loading { seq };
+        let registry = self.registry.clone();
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("quicker-ai-edit".to_owned())
+            .spawn(move || {
+                let result = client.modify_action(&current, &instruction, &registry);
+                if tx
+                    .send(super::AppEvent::ModifyAiDone { seq, result })
+                    .is_err()
+                {
+                    log::warn!("事件通道已关闭，AI 修改结果丢弃");
+                }
+                ctx.request_repaint();
+            });
+        if let Err(e) = spawned {
+            self.manager.edit_ai_state = AiState::Failed(format!("无法启动请求线程：{e}"));
+        }
     }
 
     fn save_action_form(&mut self) {
@@ -611,6 +665,11 @@ impl QuickerApp {
     }
 
     fn apply_ai_intent(&mut self, intent: AiIntent) {
+        if intent.reopen_input {
+            // 回到输入状态（保留提示词），再点「生成动作」时新结果会直接替换当前草稿
+            self.manager.ai_state = AiState::Idle;
+            return;
+        }
         if intent.goto_settings {
             self.manager.on_open(ManagerPage::Settings, &self.secrets);
             return;
@@ -785,13 +844,11 @@ impl QuickerApp {
             );
             return;
         }
+        // 模型固定为 deepseek-flash（旧配置里其它模型名会被统一迁移）
         self.config.settings.deepseek = DeepSeekConfig {
             base_url: base,
-            model: self.config.settings.deepseek.model.trim().to_owned(),
+            model: crate::model::DEEPSEEK_MODEL.to_owned(),
         };
-        if self.config.settings.deepseek.model.is_empty() {
-            self.config.settings.deepseek.model = DeepSeekConfig::default().model;
-        }
         self.secrets.deepseek_api_key = self.manager.key_draft.trim().to_owned();
         match self.store.save_secrets(&self.secrets) {
             Ok(()) => {
@@ -944,6 +1001,7 @@ struct EditorIntent {
     reset: bool,
     delete: bool,
     close: bool,
+    ai_modify: bool,
 }
 
 #[derive(Debug, Default)]
@@ -952,6 +1010,8 @@ struct AiIntent {
     save: bool,
     edit: bool,
     goto_settings: bool,
+    /// 从结果卡片点「修改描述」：回到输入状态，保留提示词以便调整后重新生成。
+    reopen_input: bool,
 }
 
 #[derive(Debug, Default)]
@@ -1226,6 +1286,15 @@ fn page_editor(
                     &mut form.action.description,
                     "可选：说明这个动作做什么，鼠标悬停方格时显示",
                     ui.available_width(),
+                );
+
+                // AI 按当前动作修改：结果直接替换下面表单内容（可继续手动调整后保存）
+                editor_ai_card(
+                    ui,
+                    pal,
+                    &mut manager.edit_ai_prompt,
+                    &mut manager.edit_ai_state,
+                    &mut intent,
                 );
 
                 // 图标 & 强调色
@@ -1533,6 +1602,75 @@ fn remove_step(form: &mut ActionForm, i: usize) {
     }
 }
 
+/// 编辑窗口里的「AI 修改当前动作」卡片：输入要求 → 后台请求 → 结果直接替换表单内容。
+fn editor_ai_card(
+    ui: &mut Ui,
+    pal: &Palette,
+    prompt: &mut String,
+    state: &mut AiState,
+    intent: &mut EditorIntent,
+) {
+    widgets::inset_frame(pal, 12).show(ui, |ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+        ui.horizontal(|ui| {
+            let (r, p) = ui.allocate_painter(vec2(18.0, 18.0), Sense::hover());
+            draw_icon(
+                &p,
+                r.rect.center(),
+                16.0,
+                Glyph::Sparkles,
+                pal.accent_text,
+                1.7,
+            );
+            ui.label(
+                RichText::new("AI 修改当前动作")
+                    .font(theme::font_semibold(13.0))
+                    .color(pal.text),
+            );
+            ui.label(
+                RichText::new("根据当前动作内容修改，结果直接替换下方表单，保存后生效")
+                    .font(theme::font_body(11.0))
+                    .color(pal.text_faint),
+            );
+        });
+        let width = ui.available_width().max(120.0);
+        widgets::text_area(
+            ui,
+            pal,
+            Id::unique("editor_ai_prompt"),
+            prompt,
+            "例如：把等待时间改成 1 秒，并在最后打开 B 站；或追加一步打开文件夹",
+            width,
+            2,
+        );
+        let loading = matches!(state, AiState::Loading { .. });
+        ui.horizontal(|ui| {
+            if loading {
+                let _spin = widgets::spinner(ui, pal, 18.0);
+                ui.label(
+                    RichText::new("AI 正在根据当前动作修改…")
+                        .font(theme::font_body(12.5))
+                        .color(pal.text_muted),
+                );
+            } else if widgets::button_ex(
+                ui,
+                pal,
+                !prompt.trim().is_empty(),
+                "AI 修改",
+                Some(Glyph::Sparkles),
+                ButtonKind::Primary,
+            )
+            .clicked()
+            {
+                intent.ai_modify = true;
+            }
+        });
+        if let AiState::Failed(msg) = state {
+            widgets::banner(ui, pal, BannerKind::Error, msg);
+        }
+    });
+}
+
 fn icon_choice(ui: &mut Ui, pal: &Palette, icon: IconId, selected: bool) -> bool {
     let (rect, resp) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::click());
     let t = ui
@@ -1749,85 +1887,87 @@ fn page_ai(
             intent.goto_settings = true;
         }
 
-        // 输入卡片
-        widgets::card_frame(pal, 14).show(ui, |ui| {
-            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-            ui.label(
-                RichText::new("描述你想一键完成的事")
-                    .font(theme::font_semibold(13.0))
-                    .color(pal.text),
-            );
-            let width = ui.available_width().max(120.0);
-            let _prompt_resp = widgets::text_area(
-                ui,
-                pal,
-                Id::unique("ai_prompt"),
-                &mut manager.ai_prompt,
-                "例如：打开工作环境——启动 VS Code 打开 D:\\work，再打开公司内网",
-                width,
-                4,
-            );
-            ui.label(
-                RichText::new("试试这些")
-                    .font(theme::font_body(11.5))
-                    .color(pal.text_faint),
-            );
-            ui.horizontal_wrapped(|ui| {
-                for example in AI_EXAMPLES {
-                    if widgets::chip(ui, pal, example, false).clicked() {
-                        manager.ai_prompt = example.to_owned();
-                    }
-                }
-            });
-            ui.add_space(2.0);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let loading = matches!(manager.ai_state, AiState::Loading { .. });
-                if loading {
-                    let _spin = widgets::spinner(ui, pal, 18.0);
-                    ui.label(
-                        RichText::new("正在生成…")
-                            .font(theme::font_body(12.5))
-                            .color(pal.text_muted),
-                    );
-                } else if widgets::button_ex(
+        // 已有生成结果时，结果卡片直接替换输入区域（点「修改描述」可回到输入状态）
+        if let AiState::Ready { draft } = &manager.ai_state {
+            draft_card_ui(ui, pal, draft, registry, &mut intent);
+        } else {
+            // 输入卡片
+            widgets::card_frame(pal, 14).show(ui, |ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                ui.label(
+                    RichText::new("描述你想一键完成的事")
+                        .font(theme::font_semibold(13.0))
+                        .color(pal.text),
+                );
+                let width = ui.available_width().max(120.0);
+                let _prompt_resp = widgets::text_area(
                     ui,
                     pal,
-                    !manager.ai_prompt.trim().is_empty(),
-                    "生成动作",
-                    Some(Glyph::Sparkles),
-                    ButtonKind::Primary,
-                )
-                .clicked()
-                {
-                    intent.generate = true;
-                }
-            });
-        });
-
-        match &manager.ai_state {
-            AiState::Idle => {}
-            AiState::Loading { .. } => {
-                widgets::card_frame(pal, 14).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let _spin = widgets::spinner(ui, pal, 20.0);
+                    Id::unique("ai_prompt"),
+                    &mut manager.ai_prompt,
+                    "例如：打开工作环境——启动 VS Code 打开 D:\\work，再打开公司内网",
+                    width,
+                    4,
+                );
+                ui.label(
+                    RichText::new("试试这些")
+                        .font(theme::font_body(11.5))
+                        .color(pal.text_faint),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    for example in AI_EXAMPLES {
+                        if widgets::chip(ui, pal, example, false).clicked() {
+                            manager.ai_prompt = example.to_owned();
+                        }
+                    }
+                });
+                ui.add_space(2.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let loading = matches!(manager.ai_state, AiState::Loading { .. });
+                    if loading {
+                        let _spin = widgets::spinner(ui, pal, 18.0);
                         ui.label(
-                            RichText::new("正在请求 DeepSeek 生成动作，通常需要 3~15 秒…")
+                            RichText::new("正在生成…")
                                 .font(theme::font_body(12.5))
                                 .color(pal.text_muted),
                         );
-                    });
-                });
-            }
-            AiState::Failed(msg) => {
-                widgets::banner(ui, pal, BannerKind::Error, msg);
-                if widgets::button(ui, pal, "重试", Some(Glyph::Refresh), ButtonKind::Secondary)
+                    } else if widgets::button_ex(
+                        ui,
+                        pal,
+                        !manager.ai_prompt.trim().is_empty(),
+                        "生成动作",
+                        Some(Glyph::Sparkles),
+                        ButtonKind::Primary,
+                    )
                     .clicked()
-                {
-                    intent.generate = true;
+                    {
+                        intent.generate = true;
+                    }
+                });
+            });
+
+            match &manager.ai_state {
+                AiState::Idle | AiState::Ready { .. } => {}
+                AiState::Loading { .. } => {
+                    widgets::card_frame(pal, 14).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let _spin = widgets::spinner(ui, pal, 20.0);
+                            ui.label(
+                                RichText::new("正在请求 DeepSeek 生成动作，通常需要 3~15 秒…")
+                                    .font(theme::font_body(12.5))
+                                    .color(pal.text_muted),
+                            );
+                        });
+                    });
                 }
-            }
-            AiState::Ready { draft } => {
-                draft_card_ui(ui, pal, draft, registry, &mut intent);
+                AiState::Failed(msg) => {
+                    widgets::banner(ui, pal, BannerKind::Error, msg);
+                    if widgets::button(ui, pal, "重试", Some(Glyph::Refresh), ButtonKind::Secondary)
+                        .clicked()
+                    {
+                        intent.generate = true;
+                    }
+                }
             }
         }
     });
@@ -2065,6 +2205,11 @@ fn draft_card_ui(
                 {
                     intent.generate = true;
                 }
+                if widgets::button(ui, pal, "修改描述", Some(Glyph::Pencil), ButtonKind::Ghost)
+                    .clicked()
+                {
+                    intent.reopen_input = true;
+                }
             });
         });
     });
@@ -2260,23 +2405,19 @@ fn page_settings(
                 ui,
                 pal,
                 "模型",
-                "deepseek-chat 速度快且支持 JSON 模式；deepseek-reasoner 推理更强但更慢、成本更高",
+                "固定使用 deepseek-flash（DeepSeek-V4.1-Flash）：速度快、成本低，支持 JSON Output；不再提供其他模型切换",
                 |ui| {
-                    ComboBox::from_id_salt("settings_model")
-                        .selected_text(
-                            RichText::new(config.settings.deepseek.model.clone())
-                                .font(theme::font_body(12.5))
-                                .color(pal.text),
-                        )
-                        .width(180.0)
-                        .show_ui(ui, |ui| {
-                            for model in ["deepseek-chat", "deepseek-reasoner"] {
-                                let selected = config.settings.deepseek.model == model;
-                                if ui.selectable_label(selected, model).clicked() && !selected {
-                                    config.settings.deepseek.model = model.to_owned();
-                                    intent.save_ai = true;
-                                }
-                            }
+                    Frame::new()
+                        .fill(pal.accent_soft(30))
+                        .stroke(Stroke::new(1.0, pal.accent_soft(80)))
+                        .corner_radius(9)
+                        .inner_margin(Margin::symmetric(12, 7))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(crate::model::DEEPSEEK_MODEL)
+                                    .font(theme::font_mono(12.0))
+                                    .color(pal.accent_text),
+                            );
                         });
                 },
             );
