@@ -1,0 +1,741 @@
+//! egui 应用外壳：状态机（隐藏 / 浮窗面板 / 管理窗口）、事件循环与窗口控制。
+//!
+//! 关键设计：
+//! - 窗口是「无边框 + 置顶 + 不占任务栏 + 不可拖拽缩放」的单个 OS 窗口，初始隐藏，隐藏时完全不渲染，
+//!   仅在收到后台事件（长按右键、AI 返回、执行失败）时通过 `logic()` 被唤醒；
+//! - **窗口尺寸始终等于当前界面尺寸**：不预留透明阴影边距，圆角、1px 边框与投影由系统窗口框架
+//!   （Win11 DWM）直接绘制，避免透明窗口在 Windows 上出现一圈「玻璃」与双层边框；
+//! - 面板与管理窗口复用同一个窗口，通过 `ViewportCommand::InnerSize / OuterPosition / Visible / Focus`
+//!   在不同的界面态之间切换；
+//! - 所有耗时操作（AI 请求、动作执行）都在后台线程完成，结果经 `mpsc` 回到 `logic()`。
+
+mod icons;
+mod manager;
+mod panel;
+mod theme;
+mod tray;
+mod widgets;
+
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, pos2, vec2, Context, Pos2, Vec2, ViewportCommand};
+
+use crate::ai::ActionDraft;
+use crate::config::ConfigStore;
+use crate::error::AiError;
+use crate::executor::{run_action, RunReport};
+use crate::hotkey::{is_outside_rect, InputWatcher, WatcherEvent};
+use crate::model::{next_action_id, Action, Config, MAX_NAME_CHARS};
+use crate::plugin::PluginRegistry;
+
+pub use manager::{ManagerPage, ManagerUi};
+pub use panel::PanelUi;
+pub use theme::Palette;
+pub use widgets::{Toast, ToastKind};
+
+/// 托盘图标触发的动作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayAction {
+    /// 显示面板（托盘左键单击 / 菜单「显示面板」）。
+    ShowPanel,
+    /// 打开管理窗口（菜单「打开管理窗口」）。
+    OpenManager,
+    /// 退出程序（菜单「退出快捷面板」）。
+    Quit,
+}
+
+/// 后台线程发回 UI 线程的事件。
+pub enum AppEvent {
+    /// 长按右键触发：携带光标物理像素坐标。
+    HotkeyShow {
+        /// 物理像素 x。
+        x: i32,
+        /// 物理像素 y。
+        y: i32,
+    },
+    /// AI 生成结束。
+    AiDone {
+        /// 请求序号（用于丢弃过期结果）。
+        seq: u64,
+        /// 生成结果。
+        result: Result<ActionDraft, AiError>,
+    },
+    /// 动作执行结束。
+    ExecDone {
+        /// 执行报告。
+        report: RunReport,
+    },
+    /// 面板可见时，鼠标左键在面板窗口之外按下（由全局输入监听线程发出，携带点击物理坐标）。
+    OutsideClick {
+        /// 点击位置物理像素 x。
+        x: i32,
+        /// 点击位置物理像素 y。
+        y: i32,
+    },
+    /// 托盘图标事件（菜单项 / 左键单击）。
+    Tray(TrayAction),
+    /// 程序图标提取结束（新建「打开软件」动作后异步补上软件自带图标）。
+    IconExtracted {
+        /// 目标动作 id。
+        action_id: String,
+        /// 提取结果。
+        result: Result<crate::model::IconImage, crate::error::IconError>,
+    },
+}
+
+/// 窗口当前所处的界面态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mode {
+    /// 隐藏（后台待命）。
+    Hidden,
+    /// 浮窗面板。
+    Panel,
+    /// 管理窗口。
+    Manager,
+}
+
+/// 为配置里缺少图标的「打开软件」简单动作补全软件自带图标；有改动返回 `true`。
+///
+/// 只处理「单步 launch」动作（面板空白格直接新建的那种），不会覆盖组合动作或已选定的图标。
+fn backfill_launch_icons(config: &mut Config) -> bool {
+    let mut changed = false;
+    for action in &mut config.actions {
+        if action.icon_image.is_some() {
+            continue;
+        }
+        let Some(target) = crate::icon::simple_launch_target(action) else {
+            continue;
+        };
+        if !target.is_file() {
+            continue;
+        }
+        match crate::icon::attach_program_icon(action, &target) {
+            Ok(()) => changed = true,
+            Err(e) => log::warn!("补全「{}」的软件图标失败：{e}", action.name),
+        }
+    }
+    changed
+}
+
+/// 把逻辑坐标的窗口矩形换算为物理像素矩形，并向四周外扩 2px 作为判定容差。
+fn physical_rect(pos: Pos2, size: Vec2, ppp: f32) -> (i32, i32, i32, i32) {
+    let ppp = if ppp > 0.1 { ppp } else { 1.0 };
+    (
+        (pos.x * ppp).floor() as i32 - 2,
+        (pos.y * ppp).floor() as i32 - 2,
+        ((pos.x + size.x) * ppp).ceil() as i32 + 2,
+        ((pos.y + size.y) * ppp).ceil() as i32 + 2,
+    )
+}
+
+/// 应用主结构。
+pub struct QuickerApp {
+    pub(super) ctx: Context,
+    pub(super) store: ConfigStore,
+    pub(super) config: Config,
+    pub(super) secrets: crate::config::Secrets,
+    pub(super) registry: Arc<PluginRegistry>,
+    pub(super) palette: Palette,
+    pub(super) font_report: theme::FontReport,
+    pub(super) mode: Mode,
+    pub(super) panel: PanelUi,
+    pub(super) manager: ManagerUi,
+    pub(super) tx: Sender<AppEvent>,
+    rx: Receiver<AppEvent>,
+    pub(super) watcher: InputWatcher,
+    /// 系统托盘图标；`None` 表示创建失败（不影响主功能）。
+    _tray: Option<tray::TrayHandle>,
+    /// 当前界面显示出来的时刻（用于跳过窗口移动过渡帧里的旧位置同步）。
+    shown_at: Instant,
+    /// 在此之前收到的「窗口外点击」事件一律忽略（用于关闭系统文件对话框后的余波）。
+    pub(super) ignore_outside_click_until: Instant,
+    last_sent_size: Option<Vec2>,
+    last_panel_pos: Option<Pos2>,
+    /// 当前登记给输入监听线程的面板物理矩形（`[left, top, right, bottom)`，已含容差）。
+    last_panel_rect: Option<(i32, i32, i32, i32)>,
+    pub(super) toast: Option<Toast>,
+    last_deleted: Option<(usize, Action)>,
+    first_frame: bool,
+    exec_in_flight: usize,
+}
+
+impl QuickerApp {
+    /// 构建应用：加载配置与密钥、装载插件、安装字体样式、启动长按监听。
+    #[must_use]
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let ctx = cc.egui_ctx.clone();
+        let font_report = theme::install_fonts(&ctx);
+        if !font_report.cjk_loaded {
+            log::warn!(
+                "未找到系统中文字体（msyh.ttc / Deng.ttf / simhei.ttf），中文可能显示为方框"
+            );
+        }
+
+        let store = ConfigStore::discover();
+        let load = store.load();
+        let mut config = load.config;
+        // 旧配置里的「打开软件」动作没有软件图标：启动时补全一次并落盘（之后不再重复提取）。
+        if backfill_launch_icons(&mut config) {
+            if let Err(e) = store.save(&config) {
+                log::warn!("保存补全的程序图标失败：{e}");
+            }
+        }
+        let secrets = store.load_secrets();
+        if let Err(e) = store.ensure_dirs() {
+            log::warn!("创建配置目录失败：{e}");
+        }
+        let registry = Arc::new(PluginRegistry::load(&store.plugins_dir()));
+        for warning in registry.warnings() {
+            log::warn!("插件加载警告：{warning}");
+        }
+
+        let mode_theme = config.settings.theme;
+        let palette = theme::palette(mode_theme);
+        theme::apply_style(&ctx, mode_theme, &palette);
+
+        let (tx, rx) = mpsc::channel::<AppEvent>();
+        let tx_hot = tx.clone();
+        let ctx_hot = ctx.clone();
+        let watcher = InputWatcher::spawn(config.settings.long_press_ms, move |ev| {
+            let app_ev = match ev {
+                WatcherEvent::LongPress { x, y } => AppEvent::HotkeyShow { x, y },
+                WatcherEvent::OutsideLeftClick { x, y } => AppEvent::OutsideClick { x, y },
+            };
+            if tx_hot.send(app_ev).is_err() {
+                log::debug!("事件接收端已关闭，忽略输入事件");
+            }
+            ctx_hot.request_repaint();
+        });
+
+        let tray = match tray::TrayHandle::install(tx.clone(), ctx.clone()) {
+            Ok(handle) => Some(handle),
+            Err(e) => {
+                log::warn!("系统托盘图标不可用：{e}");
+                None
+            }
+        };
+
+        let mut app = Self {
+            ctx,
+            store,
+            config,
+            secrets,
+            registry,
+            palette,
+            font_report,
+            mode: Mode::Hidden,
+            panel: PanelUi::default(),
+            manager: ManagerUi::default(),
+            tx,
+            rx,
+            watcher,
+            _tray: tray,
+            shown_at: Instant::now(),
+            ignore_outside_click_until: Instant::now(),
+            last_sent_size: None,
+            last_panel_pos: None,
+            last_panel_rect: None,
+            toast: None,
+            last_deleted: None,
+            first_frame: true,
+            exec_in_flight: 0,
+        };
+        if let Some(notice) = load.notice {
+            app.toast = Some(Toast {
+                kind: ToastKind::Error,
+                text: notice,
+                expires_at: 10.0,
+                action_label: None,
+            });
+        }
+        app
+    }
+
+    fn now(&self) -> f64 {
+        self.ctx.input(|i| i.time)
+    }
+
+    /// 设置一条 Toast 提示（自动滚动过期时间）。
+    pub(super) fn set_toast(&mut self, kind: ToastKind, text: String, action_label: Option<&str>) {
+        let expires_at = self.now() + if kind == ToastKind::Error { 6.0 } else { 4.5 };
+        self.toast = Some(Toast {
+            kind,
+            text,
+            expires_at,
+            action_label: action_label.map(str::to_owned),
+        });
+    }
+
+    /// 把当前配置写入磁盘；失败时弹出错误 Toast 并返回 `false`。
+    pub(super) fn persist(&mut self) -> bool {
+        match self.store.save(&self.config) {
+            Ok(()) => true,
+            Err(e) => {
+                self.set_toast(ToastKind::Error, format!("保存配置失败：{e}"), None);
+                false
+            }
+        }
+    }
+
+    /// 按当前主题重建调色板并刷新 egui 全局样式。
+    pub(super) fn apply_theme(&mut self) {
+        let mode = self.config.settings.theme;
+        self.palette = theme::palette(mode);
+        theme::apply_style(&self.ctx, mode, &self.palette);
+    }
+
+    fn viewport_info(&self) -> egui::ViewportInfo {
+        self.ctx.input(|i| i.viewport().clone())
+    }
+
+    fn send_show_commands(&mut self, pos: Pos2, size: Vec2) {
+        self.ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
+        self.ctx
+            .send_viewport_cmd(ViewportCommand::OuterPosition(pos));
+        self.ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        self.ctx.send_viewport_cmd(ViewportCommand::Focus);
+        self.last_sent_size = Some(size);
+        self.shown_at = Instant::now();
+        self.ctx.request_repaint();
+    }
+
+    /// 当前屏幕的物理像素 / 逻辑点比例（取不到时按 1.0）。
+    fn pixels_per_point(&self) -> f32 {
+        self.viewport_info()
+            .native_pixels_per_point
+            .filter(|v| *v > 0.1)
+            .unwrap_or(1.0)
+    }
+
+    fn panel_size(&self) -> Vec2 {
+        // 固定 4×4 网格：窗口尺寸与动作数量无关
+        panel::panel_window_size()
+    }
+
+    /// 把面板放到指定逻辑坐标（左上角）；面板保持在该位置直到再次切换。
+    fn enter_panel(&mut self, pos: Pos2, size: Vec2) {
+        self.mode = Mode::Panel;
+        self.panel.reset_for_open();
+        self.watcher.set_suppressed(true);
+        self.last_panel_pos = Some(pos);
+        // 先把「目标位置」的物理矩形同步给输入监听线程，而不是等下一帧从窗口读回实际位置：
+        // 窗口移动是异步的，刚显示时 egui 读到的 outer_rect 可能还是旧位置/过渡值，
+        // 此时若用户立刻点击方格，会被误判为「点在面板外」而只关闭面板、不执行动作。
+        let rect = physical_rect(pos, size, self.pixels_per_point());
+        self.last_panel_rect = Some(rect);
+        self.watcher.set_outside_close(Some(rect));
+        self.send_show_commands(pos, size);
+    }
+
+    /// 以光标为中心呼出面板（物理像素坐标来自全局轮询）。
+    pub(super) fn show_panel_at_physical(&mut self, px: i32, py: i32) {
+        let size = self.panel_size();
+        let vp = self.viewport_info();
+        let ppp = vp
+            .native_pixels_per_point
+            .filter(|v| *v > 0.1)
+            .unwrap_or(1.0);
+        let cursor = pos2(px as f32 / ppp, py as f32 / ppp);
+        let mut pos = cursor - vec2(14.0, 14.0);
+        if let Some(mon) = vp.monitor_size {
+            let max_x = (mon.x - size.x - 4.0).max(0.0);
+            let max_y = (mon.y - size.y - 4.0).max(0.0);
+            pos.x = pos.x.clamp(max_x.min(4.0), max_x);
+            pos.y = pos.y.clamp(max_y.min(4.0), max_y);
+        }
+        log::debug!(
+            "长按呼出面板：物理光标=({px},{py}) ppp={ppp} 逻辑位置={pos:?} 屏幕={:?}",
+            vp.monitor_size
+        );
+        self.enter_panel(pos.max(pos2(0.0, 0.0)), size);
+    }
+
+    /// 在屏幕中央（略偏上）显示面板，用于首次启动与缺少光标位置时的兜底。
+    pub(super) fn show_panel_centered(&mut self) {
+        let size = self.panel_size();
+        let vp = self.viewport_info();
+        let mon = vp.monitor_size.unwrap_or(vec2(1280.0, 800.0));
+        // 与 NativeOptions::centered 的初始位置保持一致（屏幕正中），避免首帧位置跳变
+        let pos = pos2(
+            ((mon.x - size.x) / 2.0).max(0.0),
+            ((mon.y - size.y) / 2.0).max(0.0),
+        );
+        self.enter_panel(pos, size);
+    }
+
+    /// 打开管理窗口并切到指定页面。
+    pub(super) fn open_manager(&mut self, page: ManagerPage, select: Option<String>) {
+        let size = vec2(manager::MANAGER_W, manager::MANAGER_H);
+        let vp = self.viewport_info();
+        let mon = vp.monitor_size.unwrap_or(vec2(1440.0, 900.0));
+        let pos = pos2(
+            ((mon.x - size.x) / 2.0).max(0.0),
+            ((mon.y - size.y) / 2.0).max(0.0),
+        );
+        self.mode = Mode::Manager;
+        self.panel.menu = None;
+        self.last_panel_rect = None;
+        self.watcher.set_suppressed(true);
+        self.watcher.set_outside_close(None);
+        self.manager
+            .on_open(page, &self.config, select.as_deref(), &self.secrets);
+        self.send_show_commands(pos, size);
+    }
+
+    /// 隐藏窗口并回到后台待命状态。
+    pub(super) fn hide_window(&mut self) {
+        self.mode = Mode::Hidden;
+        self.panel.menu = None;
+        self.panel.create_menu = None;
+        self.last_panel_rect = None;
+        self.watcher.set_suppressed(false);
+        self.watcher.set_outside_close(None);
+        self.last_sent_size = None;
+        self.ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+    }
+
+    /// 处理托盘菜单 / 点击事件。
+    fn handle_tray_action(&mut self, action: TrayAction) {
+        match action {
+            TrayAction::ShowPanel => match self.mode {
+                Mode::Hidden => self.show_panel_centered(),
+                Mode::Panel => {
+                    self.ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    self.ctx.send_viewport_cmd(ViewportCommand::Focus);
+                }
+                // 管理窗口已在前台时不强行切回面板
+                Mode::Manager => {
+                    self.ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    self.ctx.send_viewport_cmd(ViewportCommand::Focus);
+                }
+            },
+            TrayAction::OpenManager => match self.mode {
+                Mode::Manager => {
+                    self.ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    self.ctx.send_viewport_cmd(ViewportCommand::Focus);
+                }
+                _ => self.open_manager(ManagerPage::Actions, None),
+            },
+            TrayAction::Quit => {
+                self.ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+        }
+    }
+
+    /// 在后台线程执行动作；面板模式下会先隐藏面板。
+    pub(super) fn trigger_action(&mut self, action_id: &str) {
+        let Some(action) = self
+            .config
+            .actions
+            .iter()
+            .find(|a| a.id == action_id)
+            .cloned()
+        else {
+            return;
+        };
+        log::debug!("触发动作：{}（{}）", action.name, action.id);
+        if action.steps.is_empty() {
+            self.set_toast(
+                ToastKind::Error,
+                format!("「{}」没有可执行的步骤", action.name),
+                None,
+            );
+            return;
+        }
+        if self.mode == Mode::Panel {
+            self.hide_window();
+        }
+        let registry = self.registry.clone();
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.exec_in_flight += 1;
+        let spawned = std::thread::Builder::new()
+            .name("quicker-exec".to_owned())
+            .spawn(move || {
+                let report = run_action(&action, &registry, &cancel);
+                if tx.send(AppEvent::ExecDone { report }).is_err() {
+                    log::warn!("事件通道已关闭，执行结果丢弃");
+                }
+                ctx.request_repaint();
+            });
+        if let Err(e) = spawned {
+            self.exec_in_flight = self.exec_in_flight.saturating_sub(1);
+            self.set_toast(ToastKind::Error, format!("无法启动执行线程：{e}"), None);
+        }
+    }
+
+    /// 复制一个动作并插入其后（受面板容量限制）。
+    pub(super) fn duplicate_action(&mut self, action_id: &str) {
+        let Some(idx) = self.config.index_of(action_id) else {
+            return;
+        };
+        if self.config.actions.len() >= self.config.max_actions() {
+            self.set_toast(
+                ToastKind::Error,
+                "面板已满，无法再复制动作（可减少列数或删除其他动作）".to_owned(),
+                None,
+            );
+            return;
+        }
+        let mut copy = self.config.actions[idx].clone();
+        copy.id = next_action_id(&self.config.actions);
+        let mut name = format!("{} 副本", copy.name);
+        if name.chars().count() > MAX_NAME_CHARS {
+            name = name.chars().take(MAX_NAME_CHARS).collect();
+        }
+        copy.name = name;
+        let toast_name = copy.name.clone();
+        self.config.actions.insert(idx + 1, copy);
+        if self.persist() {
+            self.set_toast(
+                ToastKind::Success,
+                format!("已复制为「{toast_name}」"),
+                None,
+            );
+        }
+    }
+
+    /// 删除一个动作，并记住位置以支持「撤销」。
+    pub(super) fn delete_action(&mut self, action_id: &str) {
+        let Some(idx) = self.config.index_of(action_id) else {
+            return;
+        };
+        let removed = self.config.actions.remove(idx);
+        self.last_deleted = Some((idx, removed.clone()));
+        self.manager.on_action_removed(&removed.id);
+        if self.persist() {
+            self.set_toast(
+                ToastKind::Info,
+                format!("已删除「{}」", removed.name),
+                Some("撤销"),
+            );
+        }
+    }
+
+    /// 撤销最近一次删除。
+    fn undo_delete(&mut self) {
+        let Some((idx, action)) = self.last_deleted.take() else {
+            return;
+        };
+        if self.config.actions.len() >= self.config.max_actions() {
+            self.set_toast(
+                ToastKind::Error,
+                "面板已满，无法恢复该动作".to_owned(),
+                None,
+            );
+            self.last_deleted = Some((idx, action));
+            return;
+        }
+        let pos = idx.min(self.config.actions.len());
+        let name = action.name.clone();
+        self.config.actions.insert(pos, action);
+        if self.persist() {
+            self.set_toast(ToastKind::Success, format!("已恢复「{name}」"), None);
+        }
+    }
+
+    fn handle_event(&mut self, ev: AppEvent) {
+        match ev {
+            AppEvent::HotkeyShow { x, y } => {
+                log::debug!("收到长按右键事件：({x},{y}) 当前模式={:?}", self.mode);
+                if self.mode == Mode::Hidden {
+                    self.show_panel_at_physical(x, y);
+                }
+            }
+            AppEvent::AiDone { seq, result } => {
+                self.manager.finish_ai(seq, result);
+            }
+            AppEvent::OutsideClick { x, y } => {
+                log::debug!("收到窗口外点击事件：({x},{y}) 模式={:?}", self.mode);
+                // 只有长按呼出的浮窗面板才响应「点击外部关闭」；管理窗口不自动关闭
+                if self.mode != Mode::Panel || Instant::now() < self.ignore_outside_click_until {
+                    return;
+                }
+                // 双重校验：若点击点其实落在当前面板矩形内（例如监听线程读到的是移动前的旧矩形），
+                // 绝不能把它当成「点在外面」而关闭面板——那会让这一下点击直接丢失。
+                if let Some(rect) = self.last_panel_rect {
+                    if !is_outside_rect(x, y, rect) {
+                        log::debug!("忽略面板内的「外部点击」事件：({x},{y}) rect={rect:?}");
+                        return;
+                    }
+                }
+                self.hide_window();
+            }
+            AppEvent::Tray(action) => self.handle_tray_action(action),
+            AppEvent::IconExtracted { action_id, result } => match result {
+                Ok(image) => {
+                    // 只补全仍存在且尚未选定图标的动作（期间用户可能已删除或手动改了图标）
+                    if let Some(action) = self
+                        .config
+                        .actions
+                        .iter_mut()
+                        .find(|a| a.id == action_id && a.icon_image.is_none())
+                    {
+                        action.icon_image = Some(image);
+                        self.persist();
+                    }
+                }
+                Err(e) => log::warn!("提取程序图标失败：{e}"),
+            },
+            AppEvent::ExecDone { report } => {
+                self.exec_in_flight = self.exec_in_flight.saturating_sub(1);
+                if report.ok {
+                    log::info!("动作执行成功：{}", report.summary());
+                    return;
+                }
+                let summary = report.summary();
+                log::warn!("动作执行失败：{summary}");
+                if self.mode == Mode::Hidden {
+                    let size = self.panel_size();
+                    match self.last_panel_pos {
+                        Some(pos) => self.enter_panel(pos, size),
+                        None => self.show_panel_centered(),
+                    }
+                }
+                self.set_toast(ToastKind::Error, summary, None);
+            }
+        }
+    }
+}
+
+impl eframe::App for QuickerApp {
+    /// 隐藏状态下也会被调用：处理后台事件与首次启动展示。
+    fn logic(&mut self, _ctx: &Context, _frame: &mut eframe::Frame) {
+        while let Ok(ev) = self.rx.try_recv() {
+            self.handle_event(ev);
+        }
+        if self.first_frame {
+            self.first_frame = false;
+            self.show_panel_centered();
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        if self.mode == Mode::Hidden {
+            return;
+        }
+
+        // Esc：先关浮层（菜单 / 模态框），再隐藏窗口
+        let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        // 面板关闭只由三种方式触发：点击面板外（全局监听）、Esc、点击方格执行；
+        // 不再用「失焦自动隐藏」——Windows 常因前台锁定拒绝后台进程抢焦点，
+        // 那样会在面板刚弹出不到 1 秒就把它自己藏掉，用户看到的现象就是「点了没反应」。
+        if esc {
+            match self.mode {
+                Mode::Panel => {
+                    // 有弹窗（右键菜单 / 新建菜单）时先关弹窗，再按一次 Esc 才隐藏面板
+                    if self.panel.create_menu.take().is_none() && self.panel.menu.take().is_none() {
+                        self.hide_window();
+                        return;
+                    }
+                }
+                Mode::Manager => {
+                    if self.manager.confirm_import.is_some() {
+                        self.manager.confirm_import = None;
+                    } else {
+                        self.hide_window();
+                        return;
+                    }
+                }
+                Mode::Hidden => {}
+            }
+        }
+
+        match self.mode {
+            Mode::Panel => {
+                self.ui_panel(ui);
+                // 拖动面板后同步最新的窗口位置：执行失败需要重新展示面板时回到用户拖到的位置
+                let vp = ctx.input(|i| {
+                    (
+                        i.viewport().outer_rect,
+                        i.viewport().native_pixels_per_point.unwrap_or(1.0),
+                    )
+                });
+                // 刚显示后的头 250ms 内，窗口可能还在从旧位置/旧尺寸移动过来，
+                // 此时 egui 读到的 outer_rect 可能是过渡帧的旧值；保持 enter_panel 里
+                // 按目标位置算好的矩形，避免把正确矩形覆盖成旧位置。
+                let settled = self.shown_at.elapsed() >= Duration::from_millis(250);
+                if let Some(rect) = vp.0 {
+                    if settled && (rect.size() - self.panel_size()).length() < 4.0 {
+                        self.last_panel_pos = Some(rect.min);
+                        // 拖动面板后同步实际的窗口矩形（逻辑坐标 → 物理像素，外扩 2px 容差），
+                        // 登记给输入监听线程用于「左键点在面板外 → 立即关闭面板」。
+                        let ppp = if vp.1 > 0.1 { vp.1 } else { 1.0 };
+                        let physical = physical_rect(rect.min, rect.size(), ppp);
+                        self.last_panel_rect = Some(physical);
+                        self.watcher.set_outside_close(Some(physical));
+                    }
+                }
+            }
+            Mode::Manager => {
+                // 管理窗口不响应「点击外部关闭」
+                self.watcher.set_outside_close(None);
+                self.ui_manager(ui);
+            }
+            Mode::Hidden => {}
+        }
+
+        // 保持窗口尺寸与当前界面一致（动作增删 / 列数变化会改变面板高度）
+        let desired = match self.mode {
+            Mode::Panel => self.panel_size(),
+            Mode::Manager => vec2(manager::MANAGER_W, manager::MANAGER_H),
+            Mode::Hidden => Vec2::ZERO,
+        };
+        if self.mode != Mode::Hidden && self.last_sent_size != Some(desired) {
+            self.ctx
+                .send_viewport_cmd(ViewportCommand::InnerSize(desired));
+            self.last_sent_size = Some(desired);
+        }
+
+        // Toast 浮层（自动过期）
+        if let Some(toast) = self.toast.clone() {
+            let now = self.now();
+            if now >= toast.expires_at {
+                self.toast = None;
+            } else {
+                let clicked = widgets::show_toast(&ctx, &self.palette, &toast);
+                if clicked && toast.action_label.is_some() {
+                    self.toast = None;
+                    self.undo_delete();
+                }
+                ctx.request_repaint_after(Duration::from_millis(120));
+            }
+        }
+    }
+
+    /// 清屏色保持全透明：界面总会铺满整窗，透明只作为窗口切换 / 重排瞬间的兜底，
+    /// 避免出现一帧黑底或白底闪烁。
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0, 0.0, 0.0, 0.0]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn physical_rect_scales_with_dpi_and_pads_by_two_pixels() {
+        // 100%：左上 (100,50)、410×508 → 物理 (98,48)-(512,560)
+        assert_eq!(
+            physical_rect(pos2(100.0, 50.0), vec2(410.0, 508.0), 1.0),
+            (98, 48, 512, 560)
+        );
+        // 150%：长按呼出面板的典型位置（逻辑 319.3,319.3）
+        let rect = physical_rect(pos2(319.3, 319.3), vec2(410.0, 508.0), 1.5);
+        assert_eq!(rect, (476, 476, 1096, 1243));
+        // 面板内任意一点（例如第一个方格中心）不应被判为「面板外」
+        let tile_center = (571, 632);
+        assert!(!is_outside_rect(tile_center.0, tile_center.1, rect));
+        assert!(is_outside_rect(400, 632, rect));
+        // ppp 非法时按 1.0 处理，不产生除零 / NaN
+        assert_eq!(
+            physical_rect(pos2(10.0, 20.0), vec2(100.0, 50.0), 0.0),
+            (8, 18, 112, 72)
+        );
+    }
+}

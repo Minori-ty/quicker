@@ -1,0 +1,55 @@
+[package]
+name = "quicker-panel"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+description = "纯 Rust 实现的快捷面板：长按右键呼出，方格动作、可插拔插件、AI 生成组合动作"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "quicker_panel"
+path = "src/lib.rs"
+
+[[bin]]
+name = "quicker-panel"
+path = "src/main.rs"
+
+[dependencies]
+# GUI：eframe/egui（glow 后端）；只保留 default_fonts，关掉 wgpu 等重依赖
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts"] }
+# 配置 / 协议 JSON 序列化
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# 结构化错误
+thiserror = "2"
+# 跨平台配置目录定位（%APPDATA%）
+directories = "6"
+# 全局鼠标轮询：检测「长按右键」与光标位置，无需 unsafe 或钩子回调
+device_query = "4"
+# DeepSeek（OpenAI 兼容）HTTP 客户端：Windows 下走系统 schannel，无需 cmake
+ureq = { version = "3.6", default-features = false, features = ["native-tls", "json"] }
+# 原生文件选择对话框（导出 / 导入配置）
+rfd = "0.18"
+# 用系统默认程序打开文件、目录与网址
+open = "5"
+# 自定义程序图标（RGBA 位图）在配置 JSON 中的 base64 编解码
+base64 = "0.23"
+# 日志
+log = "0.4"
+env_logger = "0.11"
+
+[build-dependencies]
+# 构建期把 assets/icon.ico 作为 PE 资源嵌入 exe（资源管理器 / 任务栏显示应用 Logo）
+winresource = "0.1"
+
+[target.'cfg(windows)'.dependencies]
+# 系统托盘图标与右键菜单（原生 Win32 通知区域，纯 Rust 绑定）
+tray-icon = { version = "0.29", default-features = false }
+# 安全封装 Windows 注册表 API：开机自启动读写 HKCU 的 Run 项（无 unsafe，不依赖外部 reg.exe）
+winreg = "0.56"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
