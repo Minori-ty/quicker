@@ -90,8 +90,6 @@ pub enum AppEvent {
         /// 提取结果。
         result: Result<crate::model::IconImage, crate::error::IconError>,
     },
-    /// 重复启动 exe：后来者通知已运行的实例打开管理面板。
-    OpenManagerRequested,
     /// 已安装软件扫描结束（「打开软件」选择列表）。
     AppsLoaded {
         /// 扫描请求序号（用于丢弃过期结果）。
@@ -177,6 +175,10 @@ pub struct QuickerApp {
     panel_returns_to: Option<manager::ManagerPage>,
     pub(super) toast: Option<Toast>,
     first_frame: bool,
+    /// 由开机自启动（`--startup`）拉起：首帧不弹面板，只驻留托盘等待长按右键。
+    start_hidden: bool,
+    /// 单实例文件锁（首个实例持有到进程结束）。
+    _instance_lock: Option<crate::single::PrimaryInstance>,
     exec_in_flight: usize,
     /// 已安装软件扫描请求序号（面板「选择已安装的软件」浮层用）。
     pub(super) app_scan_seq: u64,
@@ -232,17 +234,6 @@ impl QuickerApp {
             ctx_hot.request_repaint();
         });
 
-        // 长按右键由常驻助手的鼠标钩子识别（守卫期间它吞掉了右键按下，轮询线程看不到这次按下），
-        // 助手主动发出 LONGPRESS 后，经同一个 HotkeyShow 事件交给界面线程处理。
-        let tx_press = tx.clone();
-        let ctx_press = ctx.clone();
-        crate::helper::set_long_press_callback(move |x, y| {
-            if tx_press.send(AppEvent::HotkeyShow { x, y }).is_err() {
-                log::debug!("事件接收端已关闭，忽略长按事件");
-            }
-            ctx_press.request_repaint();
-        });
-
         let tray = match tray::TrayHandle::install(tx.clone(), ctx.clone()) {
             Ok(handle) => Some(handle),
             Err(e) => {
@@ -274,6 +265,8 @@ impl QuickerApp {
             panel_returns_to: None,
             toast: None,
             first_frame: true,
+            start_hidden: false,
+            _instance_lock: None,
             exec_in_flight: 0,
             app_scan_seq: 0,
             installed_apps: None,
@@ -285,22 +278,19 @@ impl QuickerApp {
                 expires_at: 10.0,
             });
         }
-        // 后台预热常驻助手（加载 .NET + 编译双缓冲遮罩窗口 + 安装右键松开钩子）
-        crate::helper::set_threshold(app.config.settings.long_press_ms);
+        // 后台预热常驻助手（加载 .NET + 编译双缓冲遮罩窗口 / UIA 菜单处理 / 选中文本复制）
         crate::helper::prewarm();
         app
     }
 
-    /// 接管单实例监听：后续启动的实例发来「打开管理面板」请求时交给界面线程处理。
+    /// 接管单实例文件锁：保存在应用里直到进程结束，防止再启动第二个实例。
     pub fn attach_single_instance(&mut self, primary: crate::single::PrimaryInstance) {
-        let tx = self.tx.clone();
-        let ctx = self.ctx.clone();
-        primary.start_listener(move || {
-            if tx.send(AppEvent::OpenManagerRequested).is_err() {
-                log::debug!("事件接收端已关闭，忽略重复启动通知");
-            }
-            ctx.request_repaint();
-        });
+        self._instance_lock = Some(primary);
+    }
+
+    /// 设置由开机自启动拉起：首帧不显示面板，静默驻留托盘。
+    pub fn set_start_hidden(&mut self, hidden: bool) {
+        self.start_hidden = hidden;
     }
 
     fn now(&self) -> f64 {
@@ -383,8 +373,6 @@ impl QuickerApp {
         self.mode = Mode::Panel;
         self.panel.reset_for_open();
         self.watcher.set_suppressed(true);
-        // 面板可见时关闭「吞掉长按右键松开」：面板内右键与长按右键保持原生行为
-        crate::helper::set_guard(false);
         self.last_panel_pos = Some(pos);
         // 先把「目标位置」的物理矩形同步给输入监听线程，而不是等下一帧从窗口读回实际位置：
         // 窗口移动是异步的，刚显示时 egui 读到的 outer_rect 可能还是旧位置/过渡值，
@@ -447,9 +435,8 @@ impl QuickerApp {
         self.panel.paste_menu = None;
         self.last_panel_rect = None;
         self.panel_returns_to = None;
-        // 管理面板打开时仍允许长按右键呼出快捷面板，所以不暂停长按检测，并开启右键松开守卫
+        // 管理面板打开时仍允许长按右键呼出快捷面板，所以不暂停长按检测
         self.watcher.set_suppressed(false);
-        crate::helper::set_guard(true);
         self.watcher.set_outside_close(None);
         self.manager.on_open(page, &self.secrets);
         // 管理面板是普通窗口：不置顶（允许其他软件点击前置），显示在任务栏中
@@ -473,7 +460,6 @@ impl QuickerApp {
         self.last_panel_rect = None;
         self.panel_returns_to = None;
         self.watcher.set_suppressed(true);
-        crate::helper::set_guard(false);
         self.watcher.set_outside_close(None);
         self.manager.form = Some(form);
         self.manager.edit_ai_prompt.clear();
@@ -524,7 +510,6 @@ impl QuickerApp {
         self.last_panel_rect = None;
         self.panel_returns_to = None;
         self.watcher.set_suppressed(false);
-        crate::helper::set_guard(true);
         self.watcher.set_outside_close(None);
         self.last_sent_size = None;
         self.ctx.send_viewport_cmd(ViewportCommand::Visible(false));
@@ -709,13 +694,6 @@ impl QuickerApp {
                 self.dismiss_panel();
             }
             AppEvent::Tray(action) => self.handle_tray_action(action),
-            AppEvent::OpenManagerRequested => {
-                log::info!("检测到重复启动：打开管理面板");
-                match self.mode {
-                    Mode::Manager => self.bring_to_front(),
-                    _ => self.open_manager(ManagerPage::AiCreate),
-                }
-            }
             AppEvent::IconExtracted { action_id, result } => match result {
                 Ok(image) => {
                     // 只补全仍存在且尚未选定图标的动作（期间用户可能已删除或手动改了图标）
@@ -778,7 +756,11 @@ impl eframe::App for QuickerApp {
         }
         if self.first_frame {
             self.first_frame = false;
-            self.show_panel_centered();
+            // 开机自启动（--startup）时静默驻留托盘，不弹面板也不开管理面板；
+            // 只有手动启动且没有已运行实例时才展示快捷面板。
+            if !self.start_hidden {
+                self.show_panel_centered();
+            }
         }
     }
 

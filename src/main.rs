@@ -18,7 +18,13 @@ const APP_ICON_RGBA: &[u8] = include_bytes!("../assets/icon_64.rgba");
 
 fn main() -> eframe::Result {
     init_logging();
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // 开机自启动（注册表启动项）会附带 `--startup`：只驻留托盘、不弹面板/管理面板。
+    let startup_flag = autostart::STARTUP_FLAG;
+    let start_hidden = std::env::args().skip(1).any(|arg| arg == startup_flag);
+    let args: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|arg| arg != startup_flag)
+        .collect();
     match args.first().map(String::as_str) {
         Some("--check") => {
             print!("{}", diagnostics());
@@ -43,10 +49,18 @@ fn main() -> eframe::Result {
         None => {}
     }
 
-    // 单实例：已经有实例在运行时，只需通知它打开管理面板，本进程直接退出
+    // 旧版本的自启动项只写了 exe 路径：静默升级为附带 `--startup` 的命令，避免开机弹窗
+    if let Ok(exe) = autostart::current_exe() {
+        autostart::ensure_current_command(&exe);
+    }
+
+    // 单实例：已经有实例在运行时，本进程直接静默退出（不弹管理面板、不做任何通知）
     let store = ConfigStore::discover();
     let primary = match single::acquire(store.root()) {
-        single::InstanceRole::Secondary => return Ok(()),
+        single::InstanceRole::Secondary => {
+            log::info!("已有实例在运行，本次启动静默退出");
+            return Ok(());
+        }
         single::InstanceRole::Primary(primary) => primary,
     };
 
@@ -79,6 +93,7 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             let mut app = QuickerApp::new(cc);
             app.attach_single_instance(primary);
+            app.set_start_hidden(start_hidden);
             Ok(Box::new(app))
         }),
     )
@@ -98,6 +113,7 @@ fn print_help() {
 quicker-panel              启动程序（长按鼠标右键呼出面板）\n  \
 quicker-panel --check      打印配置目录、动作、插件与密钥状态后退出\n  \
 quicker-panel --autostart on|off|status   开启 / 关闭 / 查看开机自启动\n  \
+quicker-panel --startup    开机自启动专用：静默启动（只驻留托盘，不显示面板）\n  \
 quicker-panel --version    显示版本\n  \
 quicker-panel --help       显示本帮助\n\n\
 环境变量：\n  \

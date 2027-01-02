@@ -5,11 +5,12 @@
 //! - [`HoldDetector`]：纯状态机，输入是「当前右键是否按下」与时间戳，输出是「本次长按是否刚触发」。
 //!   不依赖系统接口，可完整单元测试。
 //! - [`InputWatcher`]：后台线程每 12ms 轮询一次全局鼠标状态（`device_query`），把按下状态喂给
-//!   状态机；触发时回调光标物理坐标。不注册系统钩子、不阻塞任何输入，也不需要 `unsafe`。
+//!   状态机；触发时回调光标物理坐标。不注册任何全局鼠标钩子、不阻塞任何输入，也不需要 `unsafe`。
 //!
-//! 说明：轮询方案无法拦截右键松开事件。面板会在触发瞬间出现在光标下方并抢占焦点，
-//! 大多数情况下右键松开落在面板上、下层程序收不到完整右键；极少数强制捕获鼠标的程序可能
-//! 仍会弹出自己的右键菜单，这是纯安全 Rust 方案的已知边界。
+//! 说明：轮询方案无法在系统层面拦截右键消息。面板会在触发瞬间出现在光标下方并抢占焦点，
+//! 大多数情况下右键松开落在面板上、下层程序收不到完整右键；资源管理器目录背景与桌面背景
+//! 会强制捕获鼠标并在松开时弹出系统右键菜单，所以触发时额外通知常驻助手（[`crate::helper`]）
+//! 只对这一种场景在松开后关闭系统菜单，其它位置完全不做拦截、正常处理。
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -185,6 +186,9 @@ impl InputWatcher {
                     let pressed = right_down && !suppress_bg.load(Ordering::Relaxed);
                     let now_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
                     if detector.update(pressed, now_ms) {
+                        // 只在起点是资源管理器 / 桌面空白背景时，助手才会在右键松开后关闭系统右键菜单；
+                        // 其它位置（浏览器、编辑器、文件项、任务栏等）完全不干预。
+                        crate::helper::arm_explorer_guard(mouse.coords.0, mouse.coords.1);
                         on_event(WatcherEvent::LongPress {
                             x: mouse.coords.0,
                             y: mouse.coords.1,

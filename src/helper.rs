@@ -6,15 +6,11 @@
 //!    点下动作要等几秒；而用 PS 脚本事件处理 `Paint` / `MouseMove`，每次移动都要在
 //!    脚本层重绘整屏且没有双缓冲，拖动时屏幕一直闪。
 //!
-//! 2. **阻止长按右键时弹原生右键菜单**：助手在 UI 线程装了一个低级鼠标钩子（WH_MOUSE_LL）。
-//!    守卫开启时（隐藏待命 / 管理面板可见，见 [`set_guard`]）所有右键「按下」先被吞掉暂存：
-//!    - 若在阈值（[`set_threshold`]）内松开 → 补发一次完整的原生右键点击（按下+抬起），
-//!      所以普通右键菜单 / 托盘菜单行为完全不变；
-//!    - 若按住达到阈值（长按）→ 直接吞掉整次右键，目标窗口（资源管理器目录背景、桌面等）
-//!      从未收到右键消息，不会再弹原生右键菜单；同时应用的长按检测弹出快捷面板；
-//!    - 按住右键拖动超过 8px → 立刻补发按下的右键，后续移动与松开正常送达。
-//!
-//!    面板弹出后守卫随即关闭，面板内的右键菜单与长按右键不受任何影响。
+//! 2. **目录背景长按右键时关闭原生右键菜单**：不安装任何全局鼠标钩子（避免拖慢整台电脑的鼠标输入，
+//!    也避免程序异常退出后残留钩子卡住系统输入）。长按触发时由输入监听线程发来 `LONGPRESSBG <x> <y>`；
+//!    助手用 UI Automation 判断起点是否在资源管理器 / 桌面的空白目录背景（命中 `List` 项目视图且
+//!    不在任何文件项 `ListItem` 上），是的话在右键松开、资源管理器右键菜单成为前台后补发一次 Esc 关闭它。
+//!    其它位置（浏览器、编辑器、文件项、任务栏、地址栏等）完全不干预，普通短按右键也照常弹出系统菜单。
 //!
 //! 3. **读取鼠标选中的文本**：`COPY <等待毫秒>` 在独立 STA 线程里记录剪贴板序号、向当前前台窗口
 //!    模拟一次 Ctrl+C、等待剪贴板变化并读出新文本，再把原剪贴板文本还原；终端窗口（Ctrl+C 会变成
@@ -25,7 +21,7 @@
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::thread;
@@ -38,24 +34,6 @@ pub const CAPTURE_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// 助手启动（加载 .NET + 编译遮罩窗口）的超时时间。
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(25);
-
-/// 等待 GUARD / THRESHOLD 指令回包的超时时间（正常只需几毫秒，超时视为助手失联并重置）。
-const COMMAND_TIMEOUT: Duration = Duration::from_millis(300);
-
-/// 长按阈值默认值（与设置页默认值一致；助手就绪后会被应用的实际配置覆盖）。
-const DEFAULT_THRESHOLD_MS: u64 = 380;
-
-/// 助手钩子识别到「长按右键达到阈值」时的回调（参数为光标物理屏幕坐标）。
-type LongPressCallback = dyn Fn(i32, i32) + Send + Sync;
-
-/// 长按右键事件回调（由读线程在收到助手主动发出的 `LONGPRESS x y` 行时调用）。
-static LONG_PRESS_CALLBACK: OnceLock<Box<LongPressCallback>> = OnceLock::new();
-
-/// 是否允许助手吞掉「长按后的右键松开」（`false` 时完全不干预鼠标，面板内右键正常）。
-static GUARD_ENABLED: AtomicBool = AtomicBool::new(false);
-
-/// 长按触发阈值（毫秒），助手就绪时同步过去。
-static THRESHOLD_MS: AtomicU64 = AtomicU64::new(DEFAULT_THRESHOLD_MS);
 
 /// 一次成功框选的结果（裁剪后的像素尺寸）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,22 +49,23 @@ pub enum ShotReply {
     Cancelled,
 }
 
-/// 常驻助手脚本：一次性编译 C# 遮罩窗口、低级鼠标钩子与指令循环，然后由 `HelperProgram::Run` 驱动。
+/// 常驻助手脚本：一次性编译 C# 遮罩窗口、UIA 菜单处理与指令循环，然后由 `HelperProgram::Run` 驱动。
 ///
 /// 协议（全部 ASCII，路径用 base64(UTF-8) 传递以避开中文编码问题）：
 /// - 就绪后向 stdout 输出 `READY`；
 /// - `SHOT <base64(utf8 输出路径)>` → 回包 `OK <宽> <高>` / `CANCELLED` / `ERROR <base64(utf8 原因)>`；
-/// - `GUARD <0|1>` → 开/关右键守卫（暂存右键按下、长按吞掉、短按补发点击），回包 `DONE`；
-/// - `THRESHOLD <毫秒>` → 设置长按阈值，回包 `DONE`；
 /// - `COPY <等待毫秒>` → 向前台窗口模拟 Ctrl+C 尝试复制选中文本，回包
 ///   `TEXT <base64(utf8 文本)>`（成功读取并已还原原剪贴板）/ `NONE`（没有选中文本、前台是终端或本程序）/
 ///   `ERROR <base64(utf8 原因)>`；
-/// - 助手主动输出 `LONGPRESS <x> <y>` → 守卫下按住右键达到阈值（物理屏幕坐标），
-///   由读线程交给 [`set_long_press_callback`] 注册的回调，不进入请求-回包通道。
+/// - `LONGPRESSBG <x> <y>` → 长按右键触发（物理屏幕坐标），**单向通知、不回包**；若起点是资源管理器/
+///   桌面空白背景，助手在右键松开后关闭系统右键菜单。
 const WORKER_SCRIPT: &str = r##"
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+Add-Type -AssemblyName WindowsBase
 Add-Type -TypeDefinition @"
 using System;
 using System.Drawing;
@@ -384,61 +363,140 @@ public static class SelectionCopy {
     }
 }
 
+public static class ExplorerMenu {
+    [StructLayout(LayoutKind.Sequential)]
+    private struct POINT {
+        public int X;
+        public int Y;
+    }
+
+    [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(POINT pt);
+    [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr hWnd, uint gaFlags);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr hWnd, System.Text.StringBuilder sb, int maxCount);
+    [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+    [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int vKey);
+    [DllImport("user32.dll")] private static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+    [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] private static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+    [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
+
+    private static string ClassName(IntPtr hWnd) {
+        System.Text.StringBuilder sb = new System.Text.StringBuilder(256);
+        GetClassName(hWnd, sb, sb.Capacity);
+        return sb.ToString();
+    }
+
+    /// 判断屏幕物理坐标是否落在资源管理器目录（或桌面）的空白背景上。
+    /// 只认自动化树里没有落在文件/文件夹项（ListItem）上、并且命中 List 容器（项目视图）的情况。
+    public static bool IsDirectoryBackgroundAt(int x, int y) {
+        POINT pt = new POINT();
+        pt.X = x;
+        pt.Y = y;
+        IntPtr h = WindowFromPoint(pt);
+        if (h == IntPtr.Zero) return false;
+        IntPtr top = GetAncestor(h, 2);
+        string topClass = ClassName(top);
+        if (topClass != "CabinetWClass" && topClass != "Progman" && topClass != "WorkerW") return false;
+        try {
+            var el = System.Windows.Automation.AutomationElement.FromPoint(new System.Windows.Point(x, y));
+            if (el == null) return false;
+            var walker = System.Windows.Automation.TreeWalker.ControlViewWalker;
+            var cur = el;
+            for (int i = 0; i < 12 && cur != null; i++) {
+                var ct = cur.Current.ControlType;
+                string tn = ct == null ? "" : ct.ProgrammaticName;
+                string cls = cur.Current.ClassName;
+                if (tn == "ControlType.ListItem" || tn == "ControlType.TreeItem"
+                    || tn == "ControlType.DataItem" || tn == "ControlType.HeaderItem") return false;
+                if (tn == "ControlType.List" && (cls == "UIItemsView" || cls == "SysListView32")) return true;
+                cur = walker.GetParent(cur);
+            }
+            return false;
+        } catch {
+            return false;
+        }
+    }
+
+    private static bool ForegroundIsExplorer() {
+        IntPtr fg = GetForegroundWindow();
+        if (fg == IntPtr.Zero) return false;
+        uint pid;
+        GetWindowThreadProcessId(fg, out pid);
+        if (pid == 0) return false;
+        try {
+            return System.Diagnostics.Process.GetProcessById((int)pid).ProcessName.ToLowerInvariant() == "explorer";
+        } catch {
+            return false;
+        }
+    }
+
+    private static void SendEscape() {
+        keybd_event(0x1B, 0, 0, UIntPtr.Zero);
+        Thread.Sleep(15);
+        keybd_event(0x1B, 0, 2, UIntPtr.Zero);
+    }
+
+    private static void FocusExplorer(IntPtr hWnd) {
+        if (hWnd == IntPtr.Zero) return;
+        try {
+            IntPtr fg = GetForegroundWindow();
+            uint fgPid;
+            uint fgThread = GetWindowThreadProcessId(fg, out fgPid);
+            uint curThread = GetCurrentThreadId();
+            if (fgThread != 0 && fgThread != curThread) AttachThreadInput(curThread, fgThread, true);
+            ShowWindow(hWnd, 5);
+            SetForegroundWindow(hWnd);
+            if (fgThread != 0 && fgThread != curThread) AttachThreadInput(curThread, fgThread, false);
+        } catch { }
+    }
+
+    /// 长按起点在目录背景时：等右键松开、资源管理器菜单出现并成为前台后，用 Esc 关闭它。
+    public static void ScheduleDismiss(int x, int y) {
+        if (!IsDirectoryBackgroundAt(x, y)) return;
+        POINT pt = new POINT();
+        pt.X = x;
+        pt.Y = y;
+        IntPtr root = GetAncestor(WindowFromPoint(pt), 2);
+        Thread t = new Thread(() => {
+            // 长按触发时按键通常还按着：等它松开（最多 8 秒）
+            int waited = 0;
+            while (waited < 8000 && (GetAsyncKeyState(0x02) & 0x8000) != 0) {
+                Thread.Sleep(8);
+                waited += 8;
+            }
+            // 右键菜单在松开后才出现并让资源管理器成为前台；最多等 450ms
+            bool sent = false;
+            for (int i = 0; i < 45; i++) {
+                if (ForegroundIsExplorer()) {
+                    Thread.Sleep(25);
+                    SendEscape();
+                    sent = true;
+                    break;
+                }
+                Thread.Sleep(10);
+            }
+            if (!sent) {
+                // 前台仍停在快捷面板（系统菜单可能弹在面板后面）：把资源管理器切回前台，
+                // 系统菜单失活会自动关闭；再补一次 Esc 确保收起。
+                FocusExplorer(root);
+                Thread.Sleep(80);
+                if (ForegroundIsExplorer()) SendEscape();
+            } else {
+                // XAML 菜单偶尔第一次 Esc 后才真正激活：若前台仍是资源管理器再补一次
+                Thread.Sleep(70);
+                if (ForegroundIsExplorer()) SendEscape();
+            }
+        });
+        t.IsBackground = true;
+        t.Start();
+    }
+}
+
 public static class HelperProgram {
-    private delegate IntPtr LowLevelMouseProc(int nCode, IntPtr wParam, IntPtr lParam);
-    private const uint REPLAY_MAGIC = 0x514B5231; // 标记助手自己补发的右键事件，钩子原样放行
     private static Form messageForm;
-    private static LowLevelMouseProc hookProc;
-    private static IntPtr hookHandle = IntPtr.Zero;
-    private static volatile bool guardEnabled = false;
-    private static volatile int thresholdMs = 380;
-    // 守卫开启时：右键按下先被吞掉并暂存（deferred），松开时再决定是「长按呼出面板」还是「补发普通右键点击」
-    private static bool deferred = false;
-    private static int rightDownTick = 0;
-    private static int rightDownX = 0;
-    private static int rightDownY = 0;
-    private static System.Windows.Forms.Timer holdTimer;
-    private static bool longFired = false;
     private static readonly object writeLock = new object();
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct MSLLHOOKSTRUCT {
-        public int x;
-        public int y;
-        public uint mouseData;
-        public uint flags;
-        public uint time;
-        public IntPtr dwExtraInfo;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct MOUSEINPUT {
-        public int dx;
-        public int dy;
-        public uint mouseData;
-        public uint dwFlags;
-        public uint time;
-        public IntPtr dwExtraInfo;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct INPUT {
-        public uint type;
-        public MOUSEINPUT mi;
-    }
-
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern IntPtr SetWindowsHookEx(int idHook, LowLevelMouseProc lpfn, IntPtr hMod, uint dwThreadId);
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern bool UnhookWindowsHookEx(IntPtr hhk);
-    [DllImport("user32.dll")]
-    private static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern IntPtr GetModuleHandle(string lpModuleName);
-    [DllImport("kernel32.dll")]
-    private static extern uint GetTickCount();
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern uint SendInput(uint nInputs, ref INPUT pInputs, int cbSize);
 
     private static void WriteLine(string text) {
         lock (writeLock) {
@@ -451,87 +509,6 @@ public static class HelperProgram {
         return "ERROR " + Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(message));
     }
 
-    private static void SendRightButton(uint flags) {
-        INPUT inp = new INPUT();
-        inp.type = 0;
-        inp.mi.dx = 0;
-        inp.mi.dy = 0;
-        inp.mi.mouseData = 0;
-        inp.mi.dwFlags = flags;
-        inp.mi.time = 0;
-        inp.mi.dwExtraInfo = new IntPtr(REPLAY_MAGIC);
-        SendInput(1, ref inp, Marshal.SizeOf(typeof(INPUT)));
-    }
-
-    private static void HoldTimerTick(object sender, EventArgs e) {
-        holdTimer.Stop();
-        if (!deferred || longFired) return;
-        if (!guardEnabled) {
-            // 按住期间守卫被关掉：把暂存的右键按下补发出去，后续松开按普通右键处理
-            deferred = false;
-            SendRightButton(0x0008);
-            return;
-        }
-        longFired = true;
-        WriteLine("LONGPRESS " + rightDownX.ToString() + " " + rightDownY.ToString());
-    }
-
-    private static IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam) {
-        if (nCode >= 0) {
-            MSLLHOOKSTRUCT info = (MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(MSLLHOOKSTRUCT));
-            if (info.dwExtraInfo != new IntPtr(REPLAY_MAGIC)) {
-                int msg = wParam.ToInt32();
-                if (msg == 0x0204) {
-                    if (guardEnabled) {
-                        // 右键按下：先吞掉并暂存，由计时器在达到阈值时发出 LONGPRESS；松开时再决定补发点击
-                        deferred = true;
-                        longFired = false;
-                        rightDownTick = unchecked((int)GetTickCount());
-                        rightDownX = info.x;
-                        rightDownY = info.y;
-                        holdTimer.Stop();
-                        holdTimer.Interval = thresholdMs < 1 ? 1 : thresholdMs;
-                        holdTimer.Start();
-                        return (IntPtr)1;
-                    }
-                } else if (msg == 0x0205) {
-                    if (deferred) {
-                        deferred = false;
-                        holdTimer.Stop();
-                        uint held = unchecked((uint)(unchecked((int)GetTickCount()) - rightDownTick));
-                        if (longFired) {
-                            longFired = false;
-                            // 长按：吞掉松开，目标窗口从未收到右键消息，不会弹原生右键菜单
-                            return (IntPtr)1;
-                        }
-                        if (held >= (uint)thresholdMs) {
-                            // 松开时才刚好达到阈值：补发 LONGPRESS 并吞掉松开
-                            WriteLine("LONGPRESS " + rightDownX.ToString() + " " + rightDownY.ToString());
-                            return (IntPtr)1;
-                        }
-                        // 短按：补发一次完整的右键点击（按下+抬起），原生右键菜单照常出现
-                        SendRightButton(0x0008);
-                        SendRightButton(0x0010);
-                        return (IntPtr)1;
-                    }
-                } else if (msg == 0x0200) {
-                    if (deferred) {
-                        int dx = info.x - rightDownX;
-                        int dy = info.y - rightDownY;
-                        if (dx > 8 || dx < -8 || dy > 8 || dy < -8) {
-                            // 按住右键拖动：取消暂存，补发按下的右键，后续移动与松开正常送达
-                            deferred = false;
-                            longFired = false;
-                            holdTimer.Stop();
-                            SendRightButton(0x0008);
-                        }
-                    }
-                }
-            }
-        }
-        return CallNextHookEx(hookHandle, nCode, wParam, lParam);
-    }
-
     private static void HandleLine(string line) {
         if (line == null) {
             try { messageForm.BeginInvoke((Action)(() => Application.ExitThread())); } catch { }
@@ -539,18 +516,36 @@ public static class HelperProgram {
         }
         line = line.Trim();
         if (line.Length == 0) return;
-        if (line.StartsWith("GUARD ")) {
-            guardEnabled = line.Substring(6).Trim() == "1";
-            WriteLine("DONE");
+        if (line.StartsWith("TARGET ")) {
+            // 调试 / 测试用：查询物理坐标是否落在资源管理器目录背景上，回包 BG 或 NO。
+            string[] parts = line.Substring(7).Split(' ');
+            int tx, ty;
+            if (parts.Length >= 2 && int.TryParse(parts[0], out tx) && int.TryParse(parts[1], out ty)) {
+                try {
+                    messageForm.BeginInvoke((Action)(() => {
+                        bool bg = false;
+                        try { bg = ExplorerMenu.IsDirectoryBackgroundAt(tx, ty); } catch { }
+                        WriteLine(bg ? "BG" : "NO");
+                    }));
+                } catch (Exception ex) {
+                    WriteLine(Error(ex.Message));
+                }
+            } else {
+                WriteLine(Error("非法的坐标"));
+            }
             return;
         }
-        if (line.StartsWith("THRESHOLD ")) {
-            int ms;
-            if (int.TryParse(line.Substring(10).Trim(), out ms) && ms >= 1) {
-                thresholdMs = ms;
-                WriteLine("DONE");
-            } else {
-                WriteLine(Error("非法的阈值"));
+        if (line.StartsWith("LONGPRESSBG ")) {
+            // 长按右键触发：若起点是资源管理器目录背景，则在右键松开后自动关闭系统右键菜单。
+            // 单向通知，不回复任何内容。
+            string[] parts = line.Substring(12).Split(' ');
+            int px, py;
+            if (parts.Length >= 2 && int.TryParse(parts[0], out px) && int.TryParse(parts[1], out py)) {
+                try {
+                    messageForm.BeginInvoke((Action)(() => {
+                        try { ExplorerMenu.ScheduleDismiss(px, py); } catch { }
+                    }));
+                } catch { }
             }
             return;
         }
@@ -612,11 +607,6 @@ public static class HelperProgram {
         } catch {
             try { ShotNative.SetProcessDPIAware(); } catch { }
         }
-        // 低级鼠标钩子的回调由安装线程的消息循环派发：必须在 UI 线程安装
-        holdTimer = new System.Windows.Forms.Timer();
-        holdTimer.Tick += HoldTimerTick;
-        hookProc = HookCallback;
-        hookHandle = SetWindowsHookEx(14, hookProc, GetModuleHandle(null), 0);
         messageForm = new Form();
         messageForm.ShowInTaskbar = false;
         messageForm.StartPosition = FormStartPosition.Manual;
@@ -629,14 +619,10 @@ public static class HelperProgram {
         reader.Start();
         WriteLine("READY");
         Application.Run(new ApplicationContext());
-        if (hookHandle != IntPtr.Zero) {
-            UnhookWindowsHookEx(hookHandle);
-            hookHandle = IntPtr.Zero;
-        }
     }
 }
 
-"@ -ReferencedAssemblies System.Windows.Forms, System.Drawing
+"@ -ReferencedAssemblies System.Windows.Forms, System.Drawing, UIAutomationClient, UIAutomationTypes, WindowsBase
 [HelperProgram]::Run()
 "##;
 
@@ -701,86 +687,30 @@ pub fn prewarm() {
     }
 }
 
-/// 注册「长按右键达到阈值」的回调（物理屏幕坐标）。
-///
-/// 守卫开启时助手会吞掉右键按下并自行计时，达到阈值后通过 `LONGPRESS` 行通知应用；
-/// 回调在助手的输出读取线程上执行，应尽快把事件转交给 UI 线程（发事件 + `request_repaint`）。
-/// 只应在 [`prewarm`] 之前调用一次，重复调用会被忽略。
-pub fn set_long_press_callback(callback: impl Fn(i32, i32) + Send + Sync + 'static) {
-    if LONG_PRESS_CALLBACK.set(Box::new(callback)).is_err() {
-        log::debug!("长按右键回调已注册过，忽略重复设置");
-    }
+/// 构造 `LONGPRESSBG` 单向通知行（物理屏幕坐标，允许负数以支持多屏虚拟桌面）。
+fn explorer_guard_line(x: i32, y: i32) -> String {
+    format!("LONGPRESSBG {x} {y}\n")
 }
 
-/// 设置助手是否吞掉「长按后的右键松开」（长按呼出面板期间必须开启）。
+/// 长按右键触发时通知常驻助手：若起点是资源管理器 / 桌面的空白目录背景，
+/// 则在右键松开、系统右键菜单出现后自动关闭它；其它位置不干预。
 ///
-/// 仅在长按真正会呼出面板的模式（隐藏待命 / 管理面板可见）开启；面板与编辑窗口可见时关闭，
-/// 这样面板里的右键菜单、长按右键都不受影响。钩子按「右键按下的那一刻」是否开启来判定：
-/// 长按触发后这里马上关掉守卫，但松开那一下仍会被吞掉，从而阻止资源管理器等弹原生右键菜单。
-///
-/// 助手尚未预热 / 正忙时只记录期望值，助手就绪时会自动同步；不会阻塞调用方。
-pub fn set_guard(enabled: bool) {
-    GUARD_ENABLED.store(enabled, Ordering::Relaxed);
-    let line = format!("GUARD {}\n", u8::from(enabled));
-    log::debug!("同步右键松开守卫：enabled={enabled}");
-    push_command(&line);
-}
-
-/// 设置长按阈值（毫秒），与 `InputWatcher::set_threshold` 保持一致。
-///
-/// 助手尚未预热 / 正忙时只记录期望值，助手就绪时会自动同步；不会阻塞调用方。
-pub fn set_threshold(ms: u64) {
-    let ms = ms.max(1);
-    THRESHOLD_MS.store(ms, Ordering::Relaxed);
-    let line = format!("THRESHOLD {ms}\n");
-    push_command(&line);
-}
-
-/// 尽力向已就绪的助手发送一条需要 `DONE` 回包的短指令；助手未就绪 / 正忙时直接返回。
-fn push_command(line: &str) {
+/// 非阻塞：助手尚未预热、正忙（例如正在框选截图）或已退出时直接忽略，绝不拖慢输入监听线程。
+pub(crate) fn arm_explorer_guard(x: i32, y: i32) {
     let Ok(mut guard) = slot().try_lock() else {
         return;
     };
     let Some(worker) = guard.as_mut() else {
         return;
     };
-    if let Err(e) = command_done(worker, line) {
-        log::debug!("向常驻助手发送指令失败（{}）：{e}", line.trim());
-        guard.take();
-    } else {
-        log::debug!("常驻助手已确认指令：{}", line.trim());
-    }
-}
-
-/// 向助手写入一行指令并等待 `DONE` 回包（有超时，避免管道错位或卡死）。
-fn command_done(worker: &mut Worker, line: &str) -> Result<(), String> {
-    worker
+    let line = explorer_guard_line(x, y);
+    if let Err(e) = worker
         .stdin
         .write_all(line.as_bytes())
         .and_then(|()| worker.stdin.flush())
-        .map_err(|e| format!("写入失败：{e}"))?;
-    let deadline = Instant::now() + COMMAND_TIMEOUT;
-    loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err("等待回包超时".to_owned());
-        }
-        match worker.lines.recv_timeout(remaining) {
-            Ok(reply) => {
-                let trimmed = reply.trim();
-                if trimmed == "DONE" {
-                    return Ok(());
-                }
-                if trimmed.is_empty() {
-                    continue;
-                }
-                return Err(format!("助手返回异常：{trimmed}"));
-            }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => {
-                return Err("助手进程已退出".to_owned());
-            }
-        }
+    {
+        log::debug!("向常驻助手发送长按位置失败：{e}");
+        guard.take();
     }
 }
 
@@ -918,22 +848,13 @@ fn parse_selection_reply(line: &str) -> Result<Option<String>, ShotError> {
     Err(ShotError::BadReply(line.to_owned()))
 }
 
-/// 确保助手进程已启动并就绪（加载 .NET、编译遮罩窗口、安装鼠标钩子完成），
-/// 并把当前的长按阈值与守卫开关同步过去。
+/// 确保助手进程已启动并就绪（加载 .NET、编译遮罩窗口与 UIA 菜单处理完成）。
 fn ensure_worker(slot: &mut Option<Worker>) -> Result<(), ShotError> {
     if slot.is_some() {
         return Ok(());
     }
-    let mut worker = spawn_worker()?;
+    let worker = spawn_worker()?;
     wait_ready(&worker)?;
-    let threshold = THRESHOLD_MS.load(Ordering::Relaxed);
-    let guard = GUARD_ENABLED.load(Ordering::Relaxed);
-    for line in [
-        format!("THRESHOLD {threshold}\n"),
-        format!("GUARD {}\n", u8::from(guard)),
-    ] {
-        command_done(&mut worker, &line).map_err(ShotError::Worker)?;
-    }
     *slot = Some(worker);
     Ok(())
 }
@@ -946,7 +867,7 @@ fn spawn_worker() -> Result<Worker, ShotError> {
     // GUI 进程直接启动控制台程序（Windows PowerShell）会弹出黑色终端窗口
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    // 脚本较长（C# 遮罩窗体 + 鼠标钩子 + 指令循环），-EncodedCommand 会超过 Windows 命令行
+    // 脚本较长（C# 遮罩窗体 + UIA 菜单处理 + 指令循环），-EncodedCommand 会超过 Windows 命令行
     // 约 32K 字符上限（CreateProcess 报「文件名或扩展名太长」），所以写成带 UTF-8 BOM 的临时
     // .ps1 再用 -File 启动（BOM 让 PS 5.1 正确识别中文），进程结束时删除。
     // 同一进程可能同时存在多个助手（例如测试里并行启动），文件名加自增序号避免互相覆盖 / 误删。
@@ -1005,12 +926,6 @@ fn spawn_worker() -> Result<Worker, ShotError> {
                     Ok(0) | Err(_) => break,
                     Ok(_) => {
                         let line = buf.trim_end_matches(['\r', '\n']);
-                        if let Some((x, y)) = parse_long_press(line) {
-                            if let Some(callback) = LONG_PRESS_CALLBACK.get() {
-                                callback(x, y);
-                            }
-                            continue;
-                        }
                         if tx.send(line.to_owned()).is_err() {
                             break;
                         }
@@ -1066,15 +981,6 @@ fn wait_ready(worker: &Worker) -> Result<(), ShotError> {
             }
         }
     }
-}
-
-/// 解析助手主动发出的长按事件行：`LONGPRESS <x> <y>`（物理屏幕坐标）。
-fn parse_long_press(line: &str) -> Option<(i32, i32)> {
-    let rest = line.strip_prefix("LONGPRESS ")?;
-    let mut parts = rest.split_whitespace();
-    let x = parts.next()?.parse::<i32>().ok()?;
-    let y = parts.next()?.parse::<i32>().ok()?;
-    Some((x, y))
 }
 
 /// 构造发往助手的请求行：`SHOT <base64(UTF-8 路径)>\n`。
@@ -1157,13 +1063,9 @@ mod tests {
     }
 
     #[test]
-    fn parses_long_press_events() {
-        assert_eq!(parse_long_press("LONGPRESS 2958 1344"), Some((2958, 1344)));
-        assert_eq!(parse_long_press("LONGPRESS -100 20"), Some((-100, 20)));
-        assert_eq!(parse_long_press("LONGPRESS 1"), None);
-        assert_eq!(parse_long_press("LONGPRESS x y"), None);
-        assert_eq!(parse_long_press("OK 1 2"), None);
-        assert_eq!(parse_long_press("LONGPRESS"), None);
+    fn explorer_guard_line_carries_physical_coordinates() {
+        assert_eq!(explorer_guard_line(2958, 1344), "LONGPRESSBG 2958 1344\n");
+        assert_eq!(explorer_guard_line(-100, 20), "LONGPRESSBG -100 20\n");
     }
 
     #[test]
@@ -1200,11 +1102,21 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn warm_worker_accepts_guard_and_threshold_commands() {
+    fn warm_worker_answers_target_query() {
         let mut worker = spawn_worker().expect("应能启动常驻助手");
         wait_ready(&worker).expect("常驻助手应报告 READY");
-        for line in ["THRESHOLD 420\n", "GUARD 1\n", "GUARD 0\n"] {
-            command_done(&mut worker, line).expect("应收到 DONE 回包");
-        }
+        worker
+            .stdin
+            .write_all(b"TARGET 5 5\n")
+            .and_then(|()| worker.stdin.flush())
+            .expect("应能写入 TARGET 指令");
+        let reply = worker
+            .lines
+            .recv_timeout(Duration::from_secs(5))
+            .expect("应收到 TARGET 回包");
+        assert!(
+            reply == "BG" || reply == "NO",
+            "TARGET 回包应为 BG 或 NO，实际：{reply}"
+        );
     }
 }
