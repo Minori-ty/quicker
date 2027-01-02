@@ -172,6 +172,7 @@ impl InputWatcher {
                 let start = Instant::now();
                 let mut detector = HoldDetector::new(threshold_bg.load(Ordering::Relaxed));
                 let mut prev_left_down = false;
+                let mut prev_right_down = false;
                 while !stop_bg.load(Ordering::Relaxed) {
                     let wanted = threshold_bg.load(Ordering::Relaxed);
                     if wanted != detector.threshold_ms() {
@@ -183,12 +184,18 @@ impl InputWatcher {
                         .get(RIGHT_BUTTON_INDEX)
                         .copied()
                         .unwrap_or(false);
-                    let pressed = right_down && !suppress_bg.load(Ordering::Relaxed);
+                    let suppressed = suppress_bg.load(Ordering::Relaxed);
+                    if right_down && !prev_right_down && !suppressed {
+                        // 右键按下瞬间（面板尚未弹出、光标下仍是原窗口）让助手判断是否目录背景。
+                        crate::helper::note_right_press(mouse.coords.0, mouse.coords.1);
+                    }
+                    prev_right_down = right_down;
+                    let pressed = right_down && !suppressed;
                     let now_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
                     if detector.update(pressed, now_ms) {
-                        // 只在起点是资源管理器 / 桌面空白背景时，助手才会在右键松开后关闭系统右键菜单；
+                        // 只有刚才按下位置是资源管理器 / 桌面空白背景时，助手才会在右键松开后关闭系统右键菜单；
                         // 其它位置（浏览器、编辑器、文件项、任务栏等）完全不干预。
-                        crate::helper::arm_explorer_guard(mouse.coords.0, mouse.coords.1);
+                        crate::helper::dismiss_explorer_menu_on_release();
                         on_event(WatcherEvent::LongPress {
                             x: mouse.coords.0,
                             y: mouse.coords.1,

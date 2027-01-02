@@ -7,9 +7,10 @@
 //!    脚本层重绘整屏且没有双缓冲，拖动时屏幕一直闪。
 //!
 //! 2. **目录背景长按右键时关闭原生右键菜单**：不安装任何全局鼠标钩子（避免拖慢整台电脑的鼠标输入，
-//!    也避免程序异常退出后残留钩子卡住系统输入）。长按触发时由输入监听线程发来 `LONGPRESSBG <x> <y>`；
-//!    助手用 UI Automation 判断起点是否在资源管理器 / 桌面的空白目录背景（命中 `List` 项目视图且
-//!    不在任何文件项 `ListItem` 上），是的话在右键松开、资源管理器右键菜单成为前台后补发一次 Esc 关闭它。
+//!    也避免程序异常退出后残留钩子卡住系统输入）。右键按下瞬间（面板还未弹出、光标下仍是原窗口）输入监听
+//!    线程发来 `PRESSBG <x> <y>`，助手用 UI Automation 判断起点是否在资源管理器 / 桌面的空白目录背景
+//!    （命中 `List` 项目视图且不在任何文件项 `ListItem` 上）并记下目标窗口；长按触发时再发 `LONGPRESSBG`，
+//!    助手在右键松开、资源管理器右键菜单成为前台后补发 Esc 关闭它。
 //!    其它位置（浏览器、编辑器、文件项、任务栏、地址栏等）完全不干预，普通短按右键也照常弹出系统菜单。
 //!
 //! 3. **读取鼠标选中的文本**：`COPY <等待毫秒>` 在独立 STA 线程里记录剪贴板序号、向当前前台窗口
@@ -57,8 +58,9 @@ pub enum ShotReply {
 /// - `COPY <等待毫秒>` → 向前台窗口模拟 Ctrl+C 尝试复制选中文本，回包
 ///   `TEXT <base64(utf8 文本)>`（成功读取并已还原原剪贴板）/ `NONE`（没有选中文本、前台是终端或本程序）/
 ///   `ERROR <base64(utf8 原因)>`；
-/// - `LONGPRESSBG <x> <y>` → 长按右键触发（物理屏幕坐标），**单向通知、不回包**；若起点是资源管理器/
-///   桌面空白背景，助手在右键松开后关闭系统右键菜单。
+/// - `PRESSBG <x> <y>` → 右键按下瞬间（物理屏幕坐标），**单向通知、不回包**；助手判断是否目录背景并记录；
+/// - `LONGPRESSBG` → 长按右键触发，**单向通知、不回包**；若刚才按下的位置是资源管理器 / 桌面空白背景，
+///   助手在右键松开后关闭系统右键菜单。
 const WORKER_SCRIPT: &str = r##"
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms
@@ -452,13 +454,39 @@ public static class ExplorerMenu {
         } catch { }
     }
 
-    /// 长按起点在目录背景时：等右键松开、资源管理器菜单出现并成为前台后，用 Esc 关闭它。
-    public static void ScheduleDismiss(int x, int y) {
-        if (!IsDirectoryBackgroundAt(x, y)) return;
-        POINT pt = new POINT();
-        pt.X = x;
-        pt.Y = y;
-        IntPtr root = GetAncestor(WindowFromPoint(pt), 2);
+    private static IntPtr armedRoot = IntPtr.Zero;
+    private static int armedTick = 0;
+
+    /// 右键按下瞬间（面板还没弹出）记录光标下的目录背景目标窗口；不弹面板也不做任何输入拦截。
+    public static void ArmAt(int x, int y) {
+        IntPtr root = IntPtr.Zero;
+        try {
+            if (IsDirectoryBackgroundAt(x, y)) {
+                POINT pt = new POINT();
+                pt.X = x;
+                pt.Y = y;
+                root = GetAncestor(WindowFromPoint(pt), 2);
+            }
+        } catch {
+            root = IntPtr.Zero;
+        }
+        armedRoot = root;
+        armedTick = Environment.TickCount;
+    }
+
+    /// 长按触发：仅当本次右键按下起点在目录背景（3 秒内记录）时，安排松开后关闭系统右键菜单。
+    public static void ScheduleDismissArmed() {
+        IntPtr root = armedRoot;
+        int tick = armedTick;
+        armedRoot = IntPtr.Zero;
+        if (root == IntPtr.Zero) return;
+        int age = unchecked(Environment.TickCount - tick);
+        if (age < 0 || age > 3000) return;
+        ScheduleDismiss(root);
+    }
+
+    /// 等右键松开、资源管理器菜单出现并成为前台后，用 Esc 关闭它。
+    private static void ScheduleDismiss(IntPtr root) {
         Thread t = new Thread(() => {
             // 长按触发时按键通常还按着：等它松开（最多 8 秒）
             int waited = 0;
@@ -535,18 +563,28 @@ public static class HelperProgram {
             }
             return;
         }
-        if (line.StartsWith("LONGPRESSBG ")) {
-            // 长按右键触发：若起点是资源管理器目录背景，则在右键松开后自动关闭系统右键菜单。
+        if (line.StartsWith("PRESSBG ")) {
+            // 右键按下瞬间：记录光标下是否是资源管理器目录背景（此时快捷面板还没弹出，光标下仍是原窗口）。
             // 单向通知，不回复任何内容。
-            string[] parts = line.Substring(12).Split(' ');
+            string[] parts = line.Substring(8).Split(' ');
             int px, py;
             if (parts.Length >= 2 && int.TryParse(parts[0], out px) && int.TryParse(parts[1], out py)) {
                 try {
                     messageForm.BeginInvoke((Action)(() => {
-                        try { ExplorerMenu.ScheduleDismiss(px, py); } catch { }
+                        try { ExplorerMenu.ArmAt(px, py); } catch { }
                     }));
                 } catch { }
             }
+            return;
+        }
+        if (line == "LONGPRESSBG") {
+            // 长按触发：若刚才按下的起点在目录背景，安排在右键松开后关闭系统右键菜单。
+            // 单向通知，不回复任何内容。
+            try {
+                messageForm.BeginInvoke((Action)(() => {
+                    try { ExplorerMenu.ScheduleDismissArmed(); } catch { }
+                }));
+            } catch { }
             return;
         }
         if (line == "COPY" || line.StartsWith("COPY ")) {
@@ -687,31 +725,38 @@ pub fn prewarm() {
     }
 }
 
-/// 构造 `LONGPRESSBG` 单向通知行（物理屏幕坐标，允许负数以支持多屏虚拟桌面）。
-fn explorer_guard_line(x: i32, y: i32) -> String {
-    format!("LONGPRESSBG {x} {y}\n")
+/// 构造 `PRESSBG` 单向通知行（物理屏幕坐标，允许负数以支持多屏虚拟桌面）。
+fn press_guard_line(x: i32, y: i32) -> String {
+    format!("PRESSBG {x} {y}\n")
 }
 
-/// 长按右键触发时通知常驻助手：若起点是资源管理器 / 桌面的空白目录背景，
-/// 则在右键松开、系统右键菜单出现后自动关闭它；其它位置不干预。
-///
-/// 非阻塞：助手尚未预热、正忙（例如正在框选截图）或已退出时直接忽略，绝不拖慢输入监听线程。
-pub(crate) fn arm_explorer_guard(x: i32, y: i32) {
+/// 尽力向已就绪的常驻助手写入一行单向通知；未就绪 / 正忙 / 已退出时直接忽略，绝不阻塞调用方。
+fn send_async_line(line: &str) {
     let Ok(mut guard) = slot().try_lock() else {
         return;
     };
     let Some(worker) = guard.as_mut() else {
         return;
     };
-    let line = explorer_guard_line(x, y);
     if let Err(e) = worker
         .stdin
         .write_all(line.as_bytes())
         .and_then(|()| worker.stdin.flush())
     {
-        log::debug!("向常驻助手发送长按位置失败：{e}");
+        log::debug!("向常驻助手发送通知失败（{}）：{e}", line.trim());
         guard.take();
     }
+}
+
+/// 右键按下瞬间通知常驻助手记录起点：若光标下是资源管理器 / 桌面的空白目录背景，
+/// 之后长按触发时助手会在右键松开后关闭系统右键菜单；其它位置不干预。
+pub(crate) fn note_right_press(x: i32, y: i32) {
+    send_async_line(&press_guard_line(x, y));
+}
+
+/// 长按右键触发时通知常驻助手：若刚才按下的起点是目录空白背景，则在右键松开后关闭系统右键菜单。
+pub(crate) fn dismiss_explorer_menu_on_release() {
+    send_async_line("LONGPRESSBG\n");
 }
 
 /// 请求一次框选截图：遮罩由常驻助手弹出并阻塞到用户完成 / 取消 / 超时。
@@ -1063,9 +1108,9 @@ mod tests {
     }
 
     #[test]
-    fn explorer_guard_line_carries_physical_coordinates() {
-        assert_eq!(explorer_guard_line(2958, 1344), "LONGPRESSBG 2958 1344\n");
-        assert_eq!(explorer_guard_line(-100, 20), "LONGPRESSBG -100 20\n");
+    fn press_guard_line_carries_physical_coordinates() {
+        assert_eq!(press_guard_line(2958, 1344), "PRESSBG 2958 1344\n");
+        assert_eq!(press_guard_line(-100, 20), "PRESSBG -100 20\n");
     }
 
     #[test]
